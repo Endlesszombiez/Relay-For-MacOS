@@ -1,0 +1,30 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+docker compose version >/dev/null
+mkdir -p .build
+work="$(mktemp -d "$PWD/.build/docker-test.XXXXXX")"
+export RELAY_KEY_FILE="$work/key" RELAY_BIND=127.0.0.1
+export RELAY_UID="$(id -u)" RELAY_GID="$(id -g)"
+export COMPOSE_PROJECT_NAME="relaytest$$"
+compose=(docker compose -f compose.yaml -f compose.build.yaml -f "$work/test.yaml")
+cleanup() {
+    "${compose[@]}" down --rmi all ||
+        echo "Docker cleanup failed for $COMPOSE_PROJECT_NAME" >&2
+    rm -rf "$work"
+}
+trap cleanup EXIT
+umask 077
+openssl rand -hex 32 > "$RELAY_KEY_FILE"
+cat > "$work/test.yaml" <<'YAML'
+services:
+  relay:
+    restart: "no"
+    ports: !override ["127.0.0.1::8443"]
+YAML
+"${compose[@]}" up --build --wait --wait-timeout 60
+RELAY_DOCKER_TEST="$("${compose[@]}" port relay 8443)"
+[[ "$RELAY_DOCKER_TEST" == 127.0.0.1:* ]] || exit 1
+export RELAY_DOCKER_TEST
+export RELAY_TEST_SECRET="$(cat "$RELAY_KEY_FILE")"
+./scripts/android test

@@ -7,6 +7,12 @@ struct PhoneView: View {
     let showDemo: () -> Void
     @State private var query = ""
     @State private var confirm = false
+    @State private var compose: ComposeTarget?
+    @State private var archive = false
+    @State private var remote = false
+    @State private var address = ""
+    @State private var secret = ""
+    private var server: ServerSettings { ServerSettings(address: address, secret: secret) }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -15,15 +21,18 @@ struct PhoneView: View {
                     Image(systemName: "bubble.left.and.bubble.right.fill").foregroundStyle(Color.accentInk)
                     Text("Relay").font(.system(size: 23, weight: .bold, design: .rounded))
                     Spacer()
-                    Text("Galaxy").font(.callout.bold()).foregroundStyle(Color.accentInk)
+                    Button { compose = ComposeTarget() } label: {
+                        Image(systemName: "square.and.pencil")
+                    }.buttonStyle(.plain).help("New message (⌘N)").accessibilityLabel("New message")
+                        .keyboardShortcut("n").disabled(phone.state != .paired || phone.sending)
                 }.font(.title2)
                 HStack {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Search previews", text: $query).textFieldStyle(.plain)
+                    TextField("Search messages", text: $query).textFieldStyle(.plain)
                 }.padding(9).background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 9))
-                Text("Notifications").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                Text("Conversations").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                 if phone.threads.isEmpty {
-                    Text("New conversations appear here when your phone shares a preview.")
+                    Text("New conversations appear here when you compose or share a preview.")
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 ScrollView {
@@ -47,8 +56,18 @@ struct PhoneView: View {
                     }
                 }
                 Divider()
-                if phone.state == .paired || !phone.threads.isEmpty {
-                    Label(phone.state == .paired ? "Phone paired" : "Session ended", systemImage: "iphone")
+                if phone.state == .archive {
+                    Label("Saved session · Read only", systemImage: "lock")
+                    Button("Close saved session") { phone.disconnect(); query = "" }
+                } else if phone.state == .paired || !phone.threads.isEmpty {
+                    if !phone.status.isEmpty {
+                        Text(phone.status).font(.callout.bold()).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if phone.state == .paired {
+                        Text(phone.online ? (phone.sms ? "Messaging on · SMS enabled" : "Messaging on · Drafts and replies") : "Allow Mac messaging on your phone to compose.")
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Label(phone.state == .paired ? (phone.remote ? "Paired via server" : "Paired locally") : "Session ended", systemImage: "iphone")
                         .foregroundStyle(Color.accentInk)
                     if let received = phone.lastTestAt {
                         Label {
@@ -62,10 +81,14 @@ struct PhoneView: View {
                         }
                         .accessibilityElement(children: .combine)
                     }
-                    Text(phone.previewCount == 1 ? "1 preview in memory" : "\(phone.previewCount) previews in memory")
+                    Text(phone.previewCount == 1 ? "1 message in memory" : "\(phone.previewCount) messages in memory")
                         .font(.callout).foregroundStyle(.secondary)
+                    if !phone.threads.isEmpty { Button("Save encrypted copy…") { archive = true } }
                     Button("Disconnect and clear…") { confirm = true }
                 } else {
+                    if phone.state != .starting && phone.state != .inviting {
+                        Button("Open saved session…") { archive = true }
+                    }
                     Button("Explore sample inbox", action: showDemo)
                         .buttonStyle(.plain).foregroundStyle(Color.accentInk)
                         .disabled(phone.state == .inviting || phone.state == .starting)
@@ -84,7 +107,9 @@ struct PhoneView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .textBackgroundColor).ignoresSafeArea())
         }
-        .alert("Disconnect and clear previews?", isPresented: $confirm) {
+        .sheet(item: $compose) { ComposeView(phone: phone, target: $0) }
+        .sheet(isPresented: $archive) { ArchiveView(phone: phone, saving: !phone.threads.isEmpty) }
+        .alert("Disconnect and clear messages?", isPresented: $confirm) {
             Button("Cancel", role: .cancel) {}
             Button("Clear Mac session", role: .destructive) { phone.disconnect(); query = "" }
         } message: { Text("This clears the in-memory inbox on this Mac. Your phone’s conversations stay unchanged.") }
@@ -100,30 +125,42 @@ struct PhoneView: View {
     @ViewBuilder private var setup: some View {
         VStack(spacing: 18) {
             switch phone.state {
+            case .archive: EmptyView()
             case .idle, .failed:
                 Image(systemName: "iphone.gen3.radiowaves.left.and.right").font(.system(size: 44))
                     .foregroundStyle(Color.accentInk)
                 Text("Connect your Galaxy").font(.largeTitle.bold())
-                Text("See new Google Messages notifications on your Mac. Previews are read-only and stay in memory until you clear them or quit.")
+                Text("Compose on your Mac and see new Google Messages alerts. Messages stay in memory unless you save an encrypted copy.")
                     .foregroundStyle(.secondary).multilineTextAlignment(.center)
-                VStack(alignment: .leading, spacing: 15) {
-                    Label("Install Relay Companion on your phone.", systemImage: "1.circle")
-                    Label("Connect both devices to the same trusted Wi-Fi.", systemImage: "2.circle")
-                    Label("Scan the code with Relay Companion.", systemImage: "3.circle")
-                }.padding(.vertical, 6)
+                Picker("Connection", selection: $remote) {
+                    Text("Local Wi-Fi").tag(false)
+                    Text("Server · 5G").tag(true)
+                }.pickerStyle(.segmented).labelsHidden()
+                if remote {
+                    TextField("relay.example.com:8443", text: $address)
+                    SecureField("64-digit hexadecimal server key", text: $secret)
+                    Text("Use your own Relay Docker server. The key is used only for this session.")
+                        .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                } else {
+                    Text("Connect both devices to the same trusted Wi-Fi. Scan the code with Relay Companion.")
+                        .multilineTextAlignment(.center)
+                }
                 if case .failed(let reason) = phone.state {
                     Text(reason).foregroundStyle(.orange).multilineTextAlignment(.center)
                 }
-                Button("Create pairing code") { phone.start() }.buttonStyle(.borderedProminent).controlSize(.large)
+                Button("Create pairing code") {
+                    phone.start(server: remote ? server : nil)
+                    secret = ""
+                }.disabled(remote && !server.valid).buttonStyle(.borderedProminent).controlSize(.large)
                 Text("No Google sign-in. Earlier conversations won’t transfer.").font(.callout).foregroundStyle(.secondary)
             case .starting:
-                ProgressView("Starting local receiver…")
+                ProgressView("Connecting…")
                 Button("Cancel") { phone.disconnect() }
             case .inviting:
                 Text("Scan with Relay Companion").font(.title.bold())
                 if let code = phone.invitation, let image = qrImage(code) {
                     Image(decorative: image, scale: 1).interpolation(.none).resizable()
-                        .frame(width: CGFloat(image.width), height: CGFloat(image.height))
+                        .frame(width: min(350, CGFloat(image.width)), height: min(350, CGFloat(image.height)))
                         .padding(22).background(.white, in: RoundedRectangle(cornerRadius: 16))
                         .accessibilityLabel("Private one-time pairing code")
                 }
@@ -135,6 +172,7 @@ struct PhoneView: View {
                 Text(phone.tested ? "Test received" : "Phone paired").font(.title.bold())
                 Text(phone.tested ? "On your phone, allow notification access and tap Start sharing previews. New Google Messages alerts will appear here." : "In Relay Companion, tap Send a test to the Mac. No notification access is needed for this test.")
                     .multilineTextAlignment(.center)
+                Button("New message  ⌘N") { compose = ComposeTarget() }.buttonStyle(.borderedProminent)
                 Text("Sessions last up to eight hours. You may need to pair again after an app restart or network change.")
                     .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
@@ -147,7 +185,7 @@ struct PhoneView: View {
                 Avatar(name: thread.title, size: 38)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(thread.title).font(.title3.bold()).lineLimit(1)
-                    Text("Google Messages · Notification previews").foregroundStyle(.secondary)
+                    Text(thread.route == "Number" ? "Phone number · Outgoing only" : "Google Messages · Notification previews").foregroundStyle(.secondary)
                 }
                 Spacer()
             }.padding(18)
@@ -164,8 +202,20 @@ struct PhoneView: View {
                 .onChange(of: thread.latest.id, initial: true) { _, id in proxy.scrollTo(id, anchor: .bottom) }
             }
             Divider()
-            Label("Read-only previews · Reply in Google Messages on your phone", systemImage: "iphone")
-                .font(.callout).foregroundStyle(.secondary).padding(16)
+            if phone.state == .paired {
+                HStack {
+                    if thread.route == "Number" {
+                        Button("Compose to this number") { compose = ComposeTarget(number: thread.title) }
+                    } else if let token = phone.replies[thread.id] {
+                        Button("Reply via notification…") { compose = ComposeTarget(reply: thread, token: token) }
+                        Text("Requires an active alert").font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Text("No reply action available.").foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("New message") { compose = ComposeTarget() }
+                }.padding(16).disabled(phone.sending)
+            }
         }.id(thread.id)
     }
 }

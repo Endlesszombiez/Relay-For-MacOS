@@ -38,7 +38,7 @@ final class ConnectionTest {
                 } catch (SocketTimeoutException timeout) {
                     finish(ticket, "Test timed out. Check the Mac sidebar, then try again.");
                 } catch (Exception error) {
-                    finish(ticket, "No confirmation. Check the Mac session and Wi-Fi, then retry.");
+                    finish(ticket, "No confirmation. Check the Mac session and network, then retry.");
                 }
             });
         } catch (RejectedExecutionException error) {

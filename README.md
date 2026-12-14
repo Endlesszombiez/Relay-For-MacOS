@@ -1,10 +1,16 @@
 # Relay for macOS
 
-Relay is a native SwiftUI Mac inbox with an optional Android companion. **Connect your Galaxy** pairs over local Wi-Fi to display new Google Messages notification previews. Follow the [setup and privacy guide](docs/galaxy.md). This is a read-only, memory-only trial. Earlier conversations, media and live replies remain unavailable.
+Relay is a native SwiftUI Mac inbox with an Android companion. Pair on local Wi-Fi or use a [self-hosted Docker server over 5G](docs/server.md). Use **⌘N** to compose by number or choose a Mac contact. Review Google Messages drafts on your phone, opt in to direct SMS where available, or reply through supported live Google Messages alerts. [Set up your Galaxy](docs/galaxy.md) for the first test.
+
+Search the current session or open a password-encrypted copy you saved. Historical Google Messages conversations and attachments do not transfer. Google Messages determines whether a draft can use RCS.
 
 ![Galaxy connection screen](docs/galaxy.png)
 
 **Explore sample inbox** opens a separate offline demo with six simulated conversations. Use sample text only. The earlier [Chrome Guest test](docs/pairing.md) is under Demo → Google Messages Web Test in sample mode. It does not transfer messages to Relay.
+
+## Docker server
+
+After the first successful [GitHub Actions build](.github/workflows/relay-server.yml), pull the Linux AMD64 or ARM64 image with `docker pull ghcr.io/endlesszombiez/relay-server:latest`. [Server setup](docs/server.md) covers private package login, Compose, pairing keys and local builds.
 
 ## Build and run
 
@@ -52,6 +58,6 @@ For an offline smoke test on the development Mac, quit Relay and launch the buil
 
 ## Scope and next decision
 
-[The plan](RELAY_PLAN.md) covers one Mac, one Galaxy S24 FE and one account. The [feasibility review](docs/feasibility.md) explains why direct Google account pairing is blocked and what the first owner-approved trial would measure. Real history coverage, media, SMS and RCS delivery remain unverified. Encrypted persistence, full-text search, notifications and an outbox belong to later milestones. No release license or publication decision has been made.
+[The plan](RELAY_PLAN.md) covers one Mac, one Galaxy S24 FE and one account. The [feasibility review](docs/feasibility.md) explains why direct Google account pairing is blocked and what the first owner-approved trial would measure. The owner confirmed receipt of a real preview. Physical SMS, reply, draft and cellular trials are still pending. There is no automatic outbox or background history import. No release license or publication decision has been made.
 
 The [pipe contract](docs/protocol.md) connects Swift in `macos/RelayCore` to the synthetic source in `bridge/internal/demo`. Only the offline probe package imports the pinned Google Messages library. None of the bundled helpers includes it.

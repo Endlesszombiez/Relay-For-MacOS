@@ -1,0 +1,22 @@
+services:
+  relay:
+    image: ghcr.io/endlesszombiez/relay-server:${RELAY_TAG:-latest}
+    user: "${RELAY_UID:-65532}:${RELAY_GID:-65532}"
+    restart: unless-stopped
+    ports:
+      - "${RELAY_BIND:-127.0.0.1}:8443:8443/tcp"
+    secrets:
+      - relay_key
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "/relay-server", "health"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+secrets:
+  relay_key:
+    file: ${RELAY_KEY_FILE:-./relay.key}

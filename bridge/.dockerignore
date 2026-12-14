@@ -1,0 +1,4 @@
+**
+!go.mod
+!cmd/relay-server/**
+!internal/tunnel/**

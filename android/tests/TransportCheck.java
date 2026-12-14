@@ -10,31 +10,59 @@ public final class TransportCheck {
         checkTestLifecycle();
         String qr = new BufferedReader(new InputStreamReader(System.in)).readLine();
         String[] fields = qr.split("\\|");
-        InetSocketAddress target = new InetSocketAddress("127.0.0.1",Integer.parseInt(fields[1].split(":")[1]));
-        try { Link.pair(qr); throw new AssertionError("production accepted loopback"); }
-        catch (IOException expected) {}
-        try {
-            Link.connect(target, new byte[32], Link.hex(fields[3]));
-            throw new AssertionError("wrong certificate accepted");
-        } catch (IOException expected) {}
-        try {
-            Link.connect(target, Link.hex(fields[2]), new byte[32]);
-            throw new AssertionError("wrong invitation accepted");
-        } catch (IOException expected) {}
-        Link link = Link.connect(target,Link.hex(fields[2]),Link.hex(fields[3]));
-        try {
-            Link.connect(target, Link.hex(fields[2]), Link.hex(fields[3]));
-            throw new AssertionError("used invitation accepted");
-        } catch (IOException expected) {}
+        Link link;
+        if (fields[0].equals("relay2")) {
+            for (int index : new int[]{3,4,5}) {
+                String[] invalid = fields.clone();
+                invalid[index] = "00".repeat(32);
+                try { Link.pair(String.join("|", invalid)); throw new AssertionError("bad credential accepted"); }
+                catch (IOException expected) {}
+            }
+            link = Link.pair(qr);
+            try { Link.pair(qr); throw new AssertionError("reused invitation accepted"); }
+            catch (IOException expected) {}
+        } else {
+            InetSocketAddress target = new InetSocketAddress("127.0.0.1",Integer.parseInt(fields[1].split(":")[1]));
+            try { Link.pair(qr); throw new AssertionError("production accepted loopback"); }
+            catch (IOException expected) {}
+            try {
+                Link.connect(target, new byte[32], Link.hex(fields[3]));
+                throw new AssertionError("wrong certificate accepted");
+            } catch (IOException expected) {}
+            try {
+                Link.connect(target, Link.hex(fields[2]), new byte[32]);
+                throw new AssertionError("wrong invitation accepted");
+            } catch (IOException expected) {}
+            link = Link.connect(target,Link.hex(fields[2]),Link.hex(fields[3]));
+            try {
+                Link.connect(target, Link.hex(fields[2]), Link.hex(fields[3]));
+                throw new AssertionError("used invitation accepted");
+            } catch (IOException expected) {}
+        }
         ConnectionTest test = new ConnectionTest(Runnable::run);
         test.start(link::sendTest);
         if (!test.result().startsWith("Mac confirmed")) throw new AssertionError("first test failed");
         for (int i : new int[]{0,0,1}) {
-            link.send(new Link.Preview("demo-key","Group","You","Hello 🌎",1700000000000L,i));
+            Link.Preview preview = new Link.Preview("demo-key","Group","You","Hello 🌎",1700000000000L,i);
+            preview.token = "11111111-1111-1111-1111-111111111111";
+            link.send(preview);
         }
         link.send(new Link.Preview("demo-key","Group","Maya","a"+"🌎".repeat(1200),1700000001000L,0));
         test.start(link::sendTest);
         if (!test.result().startsWith("Mac confirmed")) throw new AssertionError("second test failed");
+        StringBuilder seen = new StringBuilder();
+        link.commands(false, (op, expiry, to, text) -> {
+            if (op != 'd' || !text.equals("Hello 🌎") || !to.equals("+12025550123")) throw new AssertionError();
+            seen.append(op);
+            return 1;
+        }, () -> seen.length() < 1);
+        link.commands(true, (op, expiry, to, text) -> {
+            if (op == 'r' ? !to.equals("11111111-1111-1111-1111-111111111111") : !to.equals("+12025550123"))
+                throw new AssertionError();
+            seen.append(op);
+            return op == 'r' ? 2 : 1;
+        }, () -> seen.length() < 3);
+        if (!seen.toString().equals("dsr")) throw new AssertionError("unexpected commands");
     }
 
     private static void checkTestLifecycle() {

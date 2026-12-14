@@ -10,12 +10,14 @@ struct PhoneEvent: Codable, Sendable {
     var sender: String?
     var text: String?
     var timestamp: Int64?
+    var sms: Bool?
+    var token: String?
 }
 
 @MainActor @Observable
 public final class PhoneSession {
     public enum State: Equatable {
-        case idle, starting, inviting, paired, failed(String)
+        case idle, starting, inviting, paired, archive, failed(String)
     }
 
     public private(set) var state = State.idle
@@ -26,6 +28,14 @@ public final class PhoneSession {
     public private(set) var threads = [Conversation]()
     public private(set) var selected: String?
     public private(set) var previewCount = 0
+    private var channel: String?
+    public var online: Bool { channel != nil }
+    public private(set) var sms = false
+    public private(set) var replies = [String: String]()
+    public private(set) var status = ""
+    public private(set) var remote = false
+    private var pending: Outgoing?
+    public var sending: Bool { pending != nil }
     private var histories = [String: History]()
     private var receiver: Process?
     private var input: Pipe?
@@ -41,7 +51,26 @@ public final class PhoneSession {
 
     public func messages(_ id: String) -> [Message] { histories[id]?.messages ?? [] }
 
-    public func start() {
+    public func saveArchive(_ url: URL, password: String) throws {
+        try PhoneArchive(threads: threads, messages: histories.mapValues(\.messages)).save(url, password: password)
+    }
+
+    public func openArchive(_ url: URL, password: String) throws {
+        guard receiver == nil && threads.isEmpty else { throw BridgeError.malformed }
+        let saved = try PhoneArchive.open(url, password: password)
+        clear()
+        threads = saved.threads
+        for thread in threads {
+            var history = History()
+            history.merge(saved.messages[thread.id] ?? [])
+            histories[thread.id] = history
+            previewCount += history.messages.count
+        }
+        selected = threads.first?.id
+        state = .archive
+    }
+
+    public func start(server: ServerSettings? = nil) {
         guard receiver == nil else { return }
         clear()
         state = .starting
@@ -52,6 +81,17 @@ public final class PhoneSession {
         input = control
         _ = fcntl(control.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         child.executableURL = executable
+        remote = server != nil
+        if let server {
+            guard server.valid, var config = try? JSONEncoder().encode(server) else {
+                fail("Check the server address and 64-digit hexadecimal key.")
+                return
+            }
+            child.arguments = ["--server"]
+            config.append(10)
+            do { try control.fileHandleForWriting.write(contentsOf: config) }
+            catch { fail("Couldn’t configure the helper."); return }
+        }
         child.standardInput = control
         child.standardOutput = output
         child.standardError = FileHandle.nullDevice
@@ -67,9 +107,6 @@ public final class PhoneSession {
                         if byte == 10 {
                             let event = try JSONDecoder().decode(PhoneEvent.self, from: line)
                             guard await self?.receive(event, from: child) == true else { return }
-                            if event.kind == "test", let id = event.id {
-                                try control.fileHandleForWriting.write(contentsOf: Data((id + "\n").utf8))
-                            }
                             line.removeAll(keepingCapacity: true)
                         } else {
                             guard line.count < 65536 else { throw BridgeError.malformed }
@@ -88,6 +125,10 @@ public final class PhoneSession {
             fail("Invalid connection test. Rebuild Relay and pair again.")
             return false
         }
+        if event.kind == "test", let id = event.id {
+            do { try input?.fileHandleForWriting.write(contentsOf: Data((id + "\n").utf8)) }
+            catch { fail("Test acknowledgement failed."); return false }
+        }
         apply(event)
         return receiver === child
     }
@@ -104,6 +145,8 @@ public final class PhoneSession {
     }
 
     private func retire() {
+        offline()
+        replies.removeAll()
         let old = receiver
         receiver = nil
         try? input?.fileHandleForWriting.close()
@@ -120,6 +163,7 @@ public final class PhoneSession {
     }
 
     private func clear() {
+        status = ""
         histories.removeAll()
         threads.removeAll()
         selected = nil
@@ -134,10 +178,18 @@ public final class PhoneSession {
 
     func apply(_ event: PhoneEvent) {
         switch event.kind {
+        case "server_error":
+            fail("Couldn’t authenticate with your server. Check the address, port and key.")
+        case "online" where state == .paired:
+            channel = event.id
+            sms = event.sms == true
+        case "offline": offline()
+        case "result" where state == .paired:
+            if let job = pending, job.id == event.id { finish(job, event.text ?? "unknown") }
         case "no_network":
             fail("Connect your Mac to a private Wi-Fi or Ethernet network and try again.")
         case "invite":
-            guard state == .starting, let qr = event.qr, qr.hasPrefix("relay1|"), qr.count < 200 else { return }
+            guard state == .starting, let qr = event.qr, qr.hasPrefix(remote ? "relay2|" : "relay1|"), qr.count < 512 else { return }
             invitation = qr
             state = .inviting
         case "paired":
@@ -151,24 +203,89 @@ public final class PhoneSession {
             guard let id = event.id, let thread = event.thread, let title = event.title,
                   let sender = event.sender, let text = event.text, let time = event.timestamp,
                   !text.isEmpty, !thread.isEmpty, !id.isEmpty, !title.isEmpty else { return }
-            var history = histories[thread] ?? History()
-            if history.messages.contains(where: { $0.id == id }) { return }
-            guard previewCount < 5000 else {
-                fail("Reached 5,000 previews. Start a new session to clear them and reconnect.")
-                return
-            }
-            let message = Message(id: id, thread: thread, sender: sender, text: text,
-                                  sentAtMs: time, order: previewCount, media: nil, outgoing: false)
-            history.merge([message])
-            histories[thread] = history
-            previewCount += 1
-            let latest = history.messages.last ?? message
-            threads.removeAll { $0.id == thread }
-            threads.append(Conversation(id: thread, title: title, route: "Preview",
-                                        members: [], archived: false, latest: latest))
-            threads.sort { $0.latest.sentAtMs > $1.latest.sentAtMs }
-            if selected == nil { selected = thread }
+            replies[thread] = event.token
+            append(id: id, thread: thread, title: title, sender: sender, text: text, time: time, outgoing: false)
         default: break
+        }
+    }
+
+    private func append(id: String, thread: String, title: String, sender: String, text: String,
+                        time: Int64, outgoing: Bool) {
+        var history = histories[thread] ?? History()
+        if history.messages.contains(where: { $0.id == id }) { return }
+        guard previewCount < 5000 else {
+            fail("Reached 5,000 messages. Save the session before reconnecting.")
+            return
+        }
+        let message = Message(id: id, thread: thread, sender: sender, text: text,
+                              sentAtMs: time, order: previewCount, media: nil, outgoing: outgoing)
+        history.merge([message])
+        histories[thread] = history
+        previewCount += 1
+        threads.removeAll { $0.id == thread }
+        threads.append(Conversation(id: thread, title: title, route: thread.hasPrefix("to:") ? "Number" : "Preview",
+                                    members: [], archived: false, latest: history.messages.last ?? message))
+        threads.sort { $0.latest.sentAtMs > $1.latest.sentAtMs }
+        if selected == nil || outgoing { selected = thread }
+    }
+
+    @discardableResult
+    public func send(_ route: Route, target: String, text: String, replyTo: String? = nil) -> Bool {
+        guard state == .paired, let channel, pending == nil, let input, previewCount < 5000,
+              text.utf8.count <= 4096, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return false }
+        let thread, title: String
+        if route == .reply {
+            guard let replyTo, replies[replyTo] == target,
+                  let conversation = threads.first(where: { $0.id == replyTo }) else { return false }
+            thread = replyTo
+            title = conversation.title
+        } else {
+            guard phoneNumber(target) == target, route != .sms || sms else { return false }
+            thread = "to:" + target
+            title = target
+        }
+        let job = Outgoing(channel: channel, route: route, target: target, text: text, thread: thread, title: title)
+        pending = job
+        status = "Waiting for your Galaxy…"
+        do {
+            var data = try JSONEncoder().encode(job)
+            data.append(10)
+            try input.fileHandleForWriting.write(contentsOf: data)
+        } catch { finish(job, "unknown"); return false }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(22))
+            if self?.pending?.id == job.id { self?.finish(job, "unknown") }
+        }
+        return true
+    }
+
+    private func offline() {
+        channel = nil
+        sms = false
+        if let pending { finish(pending, "unknown") }
+    }
+
+    private func finish(_ job: Outgoing, _ response: String) {
+        pending = nil
+        if job.route == .reply && replies[job.thread] == job.target { replies[job.thread] = nil }
+        switch response {
+        case "accepted":
+            let label: String
+            switch job.route {
+            case .sms: label = "SMS submitted"
+            case .reply: label = "Reply submitted"
+            case .draft: label = "Draft only"
+            }
+            status = job.route == .draft ? "Open Relay Companion within 5 minutes to review and send." :
+                label + " to Android. Delivery unconfirmed."
+            append(id: job.id, thread: job.thread, title: job.title, sender: label, text: job.text,
+                   time: Int64(Date.now.timeIntervalSince1970 * 1000), outgoing: true)
+        case "offline": status = "Messaging disconnected. Reconnect before trying again."
+        case "busy": status = "Review or discard the previous draft on your Galaxy first."
+        case "expired": status = "Request or reply action expired. Check Google Messages."
+        case "rejected": status = "Phone declined. Check permissions, SIM and message length."
+        default: status = "Outcome unknown. Check your phone before trying again."
         }
     }
 }

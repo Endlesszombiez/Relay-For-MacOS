@@ -19,7 +19,8 @@ public final class Main extends Activity implements SurfaceHolder.Callback {
     private Camera camera;
     private boolean scanning;
     private TextView status, testResult;
-    private Button pair, test, access, toggle, disconnect;
+    private Button pair, test, access, toggle, disconnect, outbound, review, discard;
+    private CheckBox sms;
     private static final int TEAL = 0xff00695e;
     private final Runnable refresh = new Runnable() {
         public void run() {
@@ -35,6 +36,14 @@ public final class Main extends Activity implements SurfaceHolder.Callback {
             access.setEnabled(paired || Messages.connected);
             toggle.setEnabled(paired && Messages.connected);
             toggle.setText(Session.enabledAt == 0 ? "Start sharing previews" : "Pause sharing");
+            outbound.setEnabled(paired);
+            outbound.setText(Outbound.enabled() ? "Stop Mac messaging" : "Allow Mac messaging");
+            sms.setEnabled(paired && !Outbound.enabled());
+            if (!paired) sms.setChecked(false);
+            else if (Outbound.enabled()) sms.setChecked(Outbound.smsEnabled());
+            int visibility = Outbound.hasDraft() ? View.VISIBLE : View.GONE;
+            review.setVisibility(visibility);
+            discard.setVisibility(visibility);
             disconnect.setEnabled(paired || Session.busy);
             ui.postDelayed(this, 500);
         }
@@ -78,8 +87,10 @@ public final class Main extends Activity implements SurfaceHolder.Callback {
         LinearLayout col = column();
         text(col,"Relay Companion",28,true);
         status = text(col,Session.status,16,false);
-        text(col,"1   Pair over Wi-Fi",19,true);
-        text(col,"Use the same trusted network. Scan the code in Relay on your Mac. Camera frames stay on this phone.",15,false);
+        review = button(col,"Review draft in Google Messages",v -> Outbound.review(this,true));
+        discard = button(col,"Discard pending draft",v -> Outbound.review(this,false));
+        text(col,"1   Pair with your Mac",19,true);
+        text(col,"Use trusted Wi-Fi or your own Relay server over mobile data. Scan the code in Relay on your Mac. Camera frames stay on this phone.",15,false);
         pair = button(col,"Scan Mac code", v -> requestScan());
         test = button(col,"Send a test to the Mac", v -> {
             Session.sendTest();
@@ -89,12 +100,21 @@ public final class Main extends Activity implements SurfaceHolder.Callback {
         testResult = text(col,"",15,true);
         testResult.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         text(col,"2   Choose what to share",19,true);
-        text(col,"Android notification access is broad. Relay forwards only new Google Messages text previews while sharing is on. They can include private messages and codes. Your Mac displays them in memory.",15,false);
+        text(col,"Android notification access is broad. Relay forwards only new Google Messages text previews while sharing is on. They can include private messages and codes. Your Mac can save them if you choose.",15,false);
         access = button(col,"Open notification access", v -> {
             try { startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)); }
             catch (ActivityNotFoundException e) { Session.status = "Find Notification access in Settings."; }
         });
         toggle = button(col,"Start sharing previews", v -> Session.enable(Session.enabledAt==0));
+        text(col,"3   Send from your Mac",19,true);
+        text(col,"Allow this Mac to prepare Google Messages drafts and submit replies to active shared alerts. Review drafts here before sending on your phone.",15,false);
+        sms = new CheckBox(this);
+        sms.setText("Also allow direct SMS without phone confirmation. Uses the default SMS SIM. Carrier charges may apply.");
+        col.addView(sms);
+        outbound = button(col,"Allow Mac messaging", v -> {
+            if (Outbound.enabled()) { Outbound.disable(); sms.setChecked(false); }
+            else allowMessaging();
+        });
         text(col,"Disconnect to forget the Mac. Revoke notification access separately in Android Settings. Pair again after an app restart or session expiry.",14,false);
         disconnect = button(col,"Disconnect", v -> Session.disconnect());
         ScrollView scroll = new ScrollView(this);
@@ -104,20 +124,47 @@ public final class Main extends Activity implements SurfaceHolder.Callback {
         refresh.run();
     }
 
-    private void requestScan() {
-        List<String> needed = new ArrayList<>();
-        for (String p : new String[]{"android.permission.CAMERA","android.permission.ACCESS_LOCAL_NETWORK"}) {
-            if (p.endsWith("NETWORK") && Build.VERSION.SDK_INT<37) continue;
-            if (checkSelfPermission(p)!=PackageManager.PERMISSION_GRANTED) needed.add(p);
+    private void allowMessaging() {
+        if (!Session.paired()) return;
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2);
+            return;
         }
-        if (needed.isEmpty()) scan();
-        else requestPermissions(needed.toArray(new String[0]),1);
+        if (sms.isChecked() && checkSelfPermission("android.permission.SEND_SMS") != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.SEND_SMS"}, 3);
+            return;
+        }
+        try { startForegroundService(new Intent(this, Outbound.class).putExtra("sms", sms.isChecked())); }
+        catch (RuntimeException e) { Session.status = "Android could not start Mac messaging."; }
+    }
+
+    private String localCode;
+
+    private void requestScan() {
+        if (checkSelfPermission("android.permission.CAMERA") == PackageManager.PERMISSION_GRANTED) scan();
+        else requestPermissions(new String[]{"android.permission.CAMERA"},1);
     }
 
     @Override public void onRequestPermissionsResult(int code,String[] names,int[] grants) {
         super.onRequestPermissionsResult(code,names,grants);
+        if (code == 2 || code == 3) {
+            if (grants.length == 1 && grants[0] == PackageManager.PERMISSION_GRANTED) allowMessaging();
+            else {
+                sms.setChecked(false);
+                Session.status = code == 3 ? "Direct SMS unavailable. Tap Allow Mac messaging for drafts and replies."
+                        : "Allow Relay notifications to see the messaging controls and draft alerts.";
+            }
+            return;
+        }
+        if (code == 4) {
+            String qr = localCode;
+            localCode = null;
+            if (qr != null && grants.length == 1 && grants[0] == PackageManager.PERMISSION_GRANTED) Session.pair(qr);
+            else Session.status = "Local network access is needed for Wi-Fi pairing.";
+            return;
+        }
         for (int result : grants) if (result != PackageManager.PERMISSION_GRANTED) {
-            Session.status="Camera and local network access are needed to pair.";
+            Session.status="Camera access is needed to scan the code.";
             return;
         }
         if (code==1 && grants.length>0) scan();
@@ -161,10 +208,14 @@ public final class Main extends Activity implements SurfaceHolder.Callback {
             Camera.Size size = source.getParameters().getPreviewSize();
             LuminanceSource pixels = new PlanarYUVLuminanceSource(frame,size.width,size.height,0,0,size.width,size.height,false);
             String qr = new QRCodeReader().decode(new BinaryBitmap(new HybridBinarizer(pixels))).getText();
-            if (qr.startsWith("relay1|") && qr.length()<200) {
+            if ((qr.startsWith("relay1|") || qr.startsWith("relay2|")) && qr.length()<512) {
                 release();
-                Session.pair(qr);
                 home();
+                if (qr.startsWith("relay1|") && Build.VERSION.SDK_INT >= 37 &&
+                        checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") != PackageManager.PERMISSION_GRANTED) {
+                    localCode = qr;
+                    requestPermissions(new String[]{"android.permission.ACCESS_LOCAL_NETWORK"}, 4);
+                } else Session.pair(qr);
                 return;
             }
         } catch (Exception ignored) { /* No decodable QR in this frame. */ }

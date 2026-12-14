@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"relay.local/bridge/internal/tunnel"
 )
 
 func TestExpiredOrUnauthenticated(t *testing.T) {
@@ -39,17 +42,51 @@ func TestJavaCompanion(t *testing.T) {
 	if classes == "" {
 		t.Skip("use scripts/android test for the cross-language test")
 	}
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	for _, mode := range []string{"local", "broker", "docker"} {
+		if mode == "docker" && os.Getenv("RELAY_DOCKER_TEST") == "" {
+			continue
+		}
+		t.Run(mode, func(t *testing.T) { checkTransport(t, classes, mode) })
+	}
+}
+
+func checkTransport(t *testing.T, classes, mode string) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	var listener net.Listener
+	var err error
+	if mode == "local" {
+		listener, err = net.Listen("tcp4", "127.0.0.1:0")
+	} else {
+		address := os.Getenv("RELAY_DOCKER_TEST")
+		secret := os.Getenv("RELAY_TEST_SECRET")
+		if mode == "broker" {
+			server, e := net.Listen("tcp4", "127.0.0.1:0")
+			if e != nil {
+				t.Fatal(e)
+			}
+			address = server.Addr().String()
+			secret = strings.Repeat("ab", 32)
+			key, _ := tunnel.ParseKey(secret)
+			go tunnel.Serve(ctx, server, key)
+		}
+		if bad, e := tunnel.New(ctx, address, strings.Repeat("00", 32)); e == nil {
+			bad.Close()
+			t.Fatal("bad key accepted")
+		}
+		listener, err = tunnel.New(ctx, address, secret)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
+	input, control := io.Pipe()
+	defer control.Close()
+	defer input.Close()
+	jobs := json.NewEncoder(control)
 	reader, writer := io.Pipe()
 	defer reader.Close()
-	receipts := make(chan string, 1)
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, listener, json.NewEncoder(writer), receipts); writer.Close() }()
+	go func() { done <- serve(ctx, listener, json.NewEncoder(writer), bufio.NewScanner(input)); writer.Close() }()
 	decoder := json.NewDecoder(reader)
 	next := func(kind string) event {
 		t.Helper()
@@ -68,9 +105,9 @@ func TestJavaCompanion(t *testing.T) {
 	}
 	next("paired")
 	first := next("test")
-	receipts <- first.ID
+	io.WriteString(control, first.ID+"\n")
 	a, b, c, long := next("preview"), next("preview"), next("preview"), next("preview")
-	if a.ID != b.ID || a.ID == c.ID || a.Thread != c.Thread || a.Text != "Hello 🌎" || a.Sender != "You" ||
+	if !uuid.MatchString(a.Token) || a.ID != b.ID || a.ID == c.ID || a.Thread != c.Thread || a.Text != "Hello 🌎" || a.Sender != "You" ||
 		len(long.Text) != 4093 || strings.Contains(long.Text, "�") {
 		t.Fatal("preview identity, limit or Unicode mismatch")
 	}
@@ -78,7 +115,42 @@ func TestJavaCompanion(t *testing.T) {
 	if first.ID == "" || first.ID == second.ID {
 		t.Fatal("expected a fresh test ID")
 	}
-	receipts <- second.ID
+	io.WriteString(control, second.ID+"\n")
+	online := next("online")
+	push := func(route, target, want string, delta time.Duration) {
+		t.Helper()
+		q := request{ID: "22222222-2222-2222-2222-222222222222", Route: route, Target: target, Text: "Hello 🌎", Expires: time.Now().Add(delta).UnixMilli()}
+		q.Channel = online.ID
+		if err := jobs.Encode(q); err != nil {
+			t.Fatal(err)
+		}
+		if got := next("result"); got.ID != q.ID || got.Text != want {
+			t.Fatalf("%s: unexpected result %s", route, got.Text)
+		}
+	}
+	if online.SMS {
+		t.Fatal("unexpected SMS")
+	}
+	push("sms", "+12025550123", "rejected", time.Second)
+	push("draft", "+12025550123", "rejected", -time.Second)
+	push("draft", "1;2", "rejected", time.Second)
+	push("draft", "+12025550123", "accepted", 10*time.Second)
+	// One-shot JVM handler closes here. Verify the next socket can take over.
+	next("offline")
+	previous := online.ID
+	online = next("online")
+	if err := jobs.Encode(request{Channel: previous, ID: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	if stale := next("result"); stale.Text != "offline" || stale.ID != "stale" {
+		t.Fatal("stale command crossed reconnect")
+	}
+	if !online.SMS {
+		t.Fatal("missing SMS")
+	}
+	push("sms", "+12025550123", "accepted", 10*time.Second)
+	push("reply", a.Token, "expired", 10*time.Second)
+	next("offline")
 	if err := cmd.Wait(); err != nil {
 		t.Fatal(err)
 	}

@@ -25,9 +25,13 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"relay.local/bridge/internal/tunnel"
 )
 
 type event struct {
+	SMS       bool   `json:"sms,omitempty"`
+	Token     string `json:"token,omitempty"`
 	Kind      string `json:"kind"`
 	QR        string `json:"qr,omitempty"`
 	ID        string `json:"id,omitempty"`
@@ -57,51 +61,92 @@ func localAddress() net.IP {
 
 func main() {
 	out := json.NewEncoder(os.Stdout)
-	ip := localAddress()
-	if ip == nil {
-		_ = out.Encode(event{Kind: "no_network"})
-		return
-	}
-	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: ip})
-	if err != nil {
-		_ = out.Encode(event{Kind: "failed"})
-		return
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Hour)
 	defer cancel()
-	receipts := make(chan string, 8)
-	go func() {
-		defer cancel()
-		lines := bufio.NewScanner(os.Stdin)
-		lines.Buffer(make([]byte, 64), 64)
-		for lines.Scan() {
-			select {
-			case receipts <- lines.Text():
-			case <-ctx.Done():
-				return
-			}
+	lines := bufio.NewScanner(os.Stdin)
+	var listener net.Listener
+	var err error
+	if len(os.Args) == 2 && os.Args[1] == "--server" {
+		var cfg struct{ Address, Secret string }
+		if !lines.Scan() || json.Unmarshal(lines.Bytes(), &cfg) != nil {
+			return
 		}
-	}()
-	if serve(ctx, listener, out, receipts) != nil {
+		listener, err = tunnel.New(ctx, cfg.Address, cfg.Secret)
+		if err != nil {
+			_ = out.Encode(event{Kind: "server_error"})
+			return
+		}
+	} else {
+		ip := localAddress()
+		if ip == nil {
+			_ = out.Encode(event{Kind: "no_network"})
+			return
+		}
+		listener, err = net.ListenTCP("tcp4", &net.TCPAddr{IP: ip})
+		if err != nil {
+			_ = out.Encode(event{Kind: "failed"})
+			return
+		}
+	}
+	if serve(ctx, listener, out, lines) != nil {
 		_ = out.Encode(event{Kind: "failed"})
 	}
 }
 
+// Each authenticated phone channel gets a fresh ID and its own queue.
+// A command racing with disconnect cannot cross to the next connection.
+func (r *receiver) readCommands(lines *bufio.Scanner, cancel context.CancelFunc) {
+	defer cancel()
+	for lines.Scan() {
+		if strings.HasPrefix(lines.Text(), "{") {
+			var q request
+			if json.Unmarshal(lines.Bytes(), &q) != nil {
+				return
+			}
+			r.Lock()
+			jobs := r.jobs
+			id := r.channel
+			r.Unlock()
+			if jobs != nil && q.Channel == id {
+				select {
+				case jobs <- q:
+					continue
+				case <-r.ctx.Done():
+					return
+				case <-time.After(2 * time.Second):
+				}
+			}
+			r.emit(event{Kind: "result", ID: q.ID, Text: "offline"})
+		} else {
+			select {
+			case r.receipts <- lines.Text():
+			case <-r.ctx.Done():
+				return
+			}
+		}
+	}
+}
+
 type receiver struct {
+	controlLock sync.Mutex
+	jobs        chan request
+	channel     string
 	sync.Mutex
 	paired      bool
 	invite, key [32]byte
 	expires     time.Time
 	output      *json.Encoder
 	ctx         context.Context
-	receipts    <-chan string
+	receipts    chan string
 	testLock    sync.Mutex
 	testNumber  uint64
 }
 
-func serve(parent context.Context, listener net.Listener, output *json.Encoder, receipts <-chan string) error {
+func serve(parent context.Context, listener net.Listener, output *json.Encoder, lines *bufio.Scanner) error {
 	defer listener.Close()
 	ctx, cancel := context.WithCancel(parent)
+	var workers sync.WaitGroup
+	defer workers.Wait()
 	defer cancel()
 	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -116,13 +161,17 @@ func serve(parent context.Context, listener net.Listener, output *json.Encoder, 
 	}
 	config := &tls.Config{MinVersion: tls.VersionTLS13, SessionTicketsDisabled: true,
 		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: private}}}
-	r := &receiver{ctx: ctx, receipts: receipts, output: output, expires: now.Add(5 * time.Minute)}
+	r := &receiver{ctx: ctx, receipts: make(chan string, 8), output: output, expires: now.Add(5 * time.Minute)}
 	rand.Read(r.invite[:])
 	rand.Read(r.key[:])
 	qr := fmt.Sprintf("relay1|%s|%x|%x", listener.Addr(), sha256.Sum256(der), r.invite)
+	if remote, ok := listener.(*tunnel.Listener); ok {
+		qr = fmt.Sprintf("relay2|%s|%x|%x", remote.Invite(), sha256.Sum256(der), r.invite)
+	}
 	if err = output.Encode(event{Kind: "invite", QR: qr}); err != nil {
 		return err
 	}
+	go r.readCommands(lines, cancel)
 	timer := time.AfterFunc(time.Until(r.expires), func() {
 		r.Lock()
 		defer r.Unlock()
@@ -133,8 +182,6 @@ func serve(parent context.Context, listener net.Listener, output *json.Encoder, 
 	defer timer.Stop()
 	context.AfterFunc(ctx, func() { listener.Close() })
 	slots := make(chan struct{}, 8)
-	var workers sync.WaitGroup
-	defer workers.Wait()
 	for {
 		c, err := listener.Accept()
 		if err != nil {
@@ -163,7 +210,7 @@ func serve(parent context.Context, listener net.Listener, output *json.Encoder, 
 	}
 }
 
-// A connection carries one command. Only a valid invitation can receive the
+// A connection carries one operation or a bidirectional control stream. Only a valid invitation can receive the
 // session credential. No remote client can choose the event type sent to Swift.
 func (r *receiver) handle(c io.ReadWriter) {
 	var header [33]byte
@@ -194,7 +241,19 @@ func (r *receiver) handle(c io.ReadWriter) {
 	case 'T':
 		r.test(c)
 		return
-	case 'M':
+	case 'C':
+		if conn, ok := c.(net.Conn); ok {
+			r.control(conn)
+		}
+		return
+	case 'R', 'M':
+		if header[0] == 'R' {
+			var token [36]byte
+			if _, err := io.ReadFull(c, token[:]); err != nil || !uuid.Match(token[:]) {
+				return
+			}
+			e.Token = string(token[:])
+		}
 		e.Kind = "preview"
 		var ids [64]byte
 		if _, err := io.ReadFull(c, ids[:]); err != nil {

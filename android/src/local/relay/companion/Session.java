@@ -30,7 +30,7 @@ final class Session {
                     status = "Paired. Sharing is off.";
                 }
             } catch (Exception e) {
-                if (generation == ticket) status = "Couldn’t pair. Check Wi-Fi and scan a fresh code.";
+                if (generation == ticket) status = "Couldn’t pair. Check the network and scan a fresh code.";
             } finally { if (generation == ticket) busy = false; }
         });
     }
@@ -41,6 +41,8 @@ final class Session {
     }
 
     static synchronized void disconnect() {
+        Outbound.disable();
+        Messages.clear();
         generation++;
         enabledAt = 0;
         queue.getQueue().clear();
@@ -51,6 +53,7 @@ final class Session {
     }
 
     static synchronized void enable(boolean enabled) {
+        Messages.clear();
         generation++;
         queue.getQueue().clear();
         enabledAt = enabled && paired() ? System.currentTimeMillis() : 0;
@@ -74,7 +77,7 @@ final class Session {
                     current.send(preview);
                     if (ticket == generation) status = "Mac received a preview.";
                 } catch (Exception e) {
-                    if (ticket == generation) status = "Delivery failed. Check Wi-Fi and the Mac session. Try a test.";
+                    if (ticket == generation) status = "Delivery failed. Check the network and the Mac session. Try a test.";
                 }
             });
         } catch (RejectedExecutionException e) { status = "Too many previews. Some were skipped."; }

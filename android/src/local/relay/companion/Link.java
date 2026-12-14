@@ -7,15 +7,24 @@ import java.security.*;
 import java.security.cert.*;
 import java.util.Arrays;
 import javax.net.ssl.*;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 /** A short-lived connection to the exact certificate scanned on the Mac. */
 final class Link {
     private final InetSocketAddress address;
     private final SSLSocketFactory sockets;
     private final byte[] key;
+    private final byte[] room, access;
 
     static Link pair(String qr) throws Exception {
         String[] fields = qr.split("\\|", -1);
+        if (fields.length == 6 && fields[0].equals("relay2")) {
+            if (!fields[1].matches("[a-zA-Z0-9][a-zA-Z0-9.-]{0,150}:[1-9][0-9]{0,4}")) throw new IOException();
+            String[] server = fields[1].split(":");
+            return connect(InetSocketAddress.createUnresolved(server[0], Integer.parseInt(server[1])),
+                    hex(fields[4]), hex(fields[5]), hex(fields[2]), hex(fields[3]));
+        }
         if (fields.length != 4 || !fields[0].equals("relay1")) throw new IOException();
         String[] target = fields[1].split(":", -1);
         if (target.length != 2 || !target[0].matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")
@@ -33,6 +42,11 @@ final class Link {
     }
 
     static Link connect(InetSocketAddress target, byte[] pin, byte[] invitation) throws Exception {
+        return connect(target, pin, invitation, null, null);
+    }
+
+    private static Link connect(InetSocketAddress target, byte[] pin, byte[] invitation,
+                                byte[] room, byte[] access) throws Exception {
         SSLContext context = SSLContext.getInstance("TLSv1.3");
         context.init(null, new TrustManager[]{new X509TrustManager() {
             public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
@@ -47,7 +61,7 @@ final class Link {
                 } catch (GeneralSecurityException e) { throw new CertificateException(); }
             }
         }}, null);
-        Link link = new Link(target, context.getSocketFactory());
+        Link link = new Link(target, context.getSocketFactory(), room, access);
         try (SSLSocket socket = link.socket()) {
             DataOutputStream out = new DataOutputStream(socket.getOutputStream());
             out.writeByte('P');
@@ -58,26 +72,87 @@ final class Link {
         return link;
     }
 
-    private Link(InetSocketAddress address, SSLSocketFactory sockets) {
+    private Link(InetSocketAddress address, SSLSocketFactory sockets, byte[] room, byte[] access) {
+        this.room = room;
+        this.access = access;
         this.address = address;
         this.sockets = sockets;
         this.key = new byte[32];
     }
 
-    private SSLSocket socket() throws IOException {
-        SSLSocket socket = (SSLSocket)sockets.createSocket();
+    private SSLSocket socket() throws Exception {
+        Socket raw = new Socket();
         try {
+            raw.setSoTimeout(7000);
+            InetSocketAddress target = address.isUnresolved()
+                    ? new InetSocketAddress(address.getHostString(), address.getPort()) : address;
+            raw.connect(target, 5000);
+            if (room != null) {
+                byte[] nonce = new byte[32];
+                new DataInputStream(raw.getInputStream()).readFully(nonce);
+                Mac mac = Mac.getInstance("HmacSHA256");
+                mac.init(new SecretKeySpec(access, "HmacSHA256"));
+                mac.update((byte)'P');
+                mac.update(room);
+                DataOutputStream proof = new DataOutputStream(raw.getOutputStream());
+                proof.writeByte('P');
+                proof.write(room);
+                proof.write(mac.doFinal(nonce));
+                proof.flush();
+                if (raw.getInputStream().read() != 1) throw new IOException();
+            }
+            SSLSocket socket = (SSLSocket)sockets.createSocket(raw, target.getHostString(), target.getPort(), true);
             socket.setEnabledProtocols(new String[]{"TLSv1.3"});
-            socket.setSoTimeout(5000);
-            socket.connect(address, 3500);
+            socket.setSoTimeout(7000);
             socket.startHandshake();
             return socket;
-        } catch (IOException e) { socket.close(); throw e; }
+        } catch (Exception e) { raw.close(); throw e; }
+    }
+
+    interface Handler {
+        int perform(char route, long expires, String target, String text);
+    }
+
+    void commands(boolean sms, Handler handler, java.util.function.BooleanSupplier active) throws Exception {
+        try (SSLSocket socket = socket()) {
+            socket.setSoTimeout(25000);
+            DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+            DataInputStream in = new DataInputStream(socket.getInputStream());
+            out.writeByte('C');
+            out.write(key);
+            out.writeBoolean(sms);
+            out.flush();
+            while (active.getAsBoolean()) {
+                int op = in.readUnsignedByte();
+                int result = 0;
+                if (op != 0) {
+                    long expires = in.readLong();
+                    String target = readField(in, 36);
+                    String text = readField(in, 4096);
+                    long remaining = expires - System.currentTimeMillis();
+                    if (remaining <= 0 || remaining > 30000) result = 2;
+                    else if (active.getAsBoolean() && !text.trim().isEmpty() &&
+                            (op == 'r' ? target.matches("[a-fA-F0-9-]{36}") :
+                            (op == 'd' || (sms && op == 's')) && target.matches("[+]?[0-9]{7,15}")))
+                        result = handler.perform((char)op, expires, target, text);
+                }
+                out.writeByte(result);
+                out.flush();
+            }
+        }
+    }
+
+    private static String readField(DataInputStream in, int limit) throws IOException {
+        int count = in.readUnsignedShort();
+        if (count > limit) throw new IOException();
+        byte[] bytes = new byte[count];
+        in.readFully(bytes);
+        return new String(bytes, StandardCharsets.UTF_8);
     }
 
     void sendTest() throws Exception { transmit('T', null); }
 
-    void send(Preview preview) throws Exception { transmit('M', preview); }
+    void send(Preview preview) throws Exception { transmit(preview.token == null ? 'M' : 'R', preview); }
 
     private void transmit(char command, Preview preview) throws Exception {
         try (SSLSocket socket = socket()) {
@@ -105,6 +180,7 @@ final class Link {
         final String conversation, title, sender, body;
         final long time;
         final int occurrence;
+        String token;
 
         Preview(String conversation, String title, String sender, String body, long time, int occurrence) {
             this.conversation = conversation;
@@ -124,6 +200,7 @@ final class Link {
             identity.writeInt(occurrence);
             identity.writeUTF(sender);
             identity.writeUTF(body);
+            if (token != null) out.writeBytes(token);
             out.write(thread);
             out.write(hash(buffer.toByteArray()));
             out.writeLong(time);

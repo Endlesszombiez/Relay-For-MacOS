@@ -1,0 +1,5 @@
+services:
+  relay:
+    image: ${COMPOSE_PROJECT_NAME}-relay:local
+    pull_policy: build
+    build: ./bridge
