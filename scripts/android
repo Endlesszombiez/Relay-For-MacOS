@@ -1,0 +1,34 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export JAVA_HOME="${JAVA_HOME:-/Applications/DataGrip.app/Contents/jbr/Contents/Home}"
+export PATH="$JAVA_HOME/bin:$PWD/.build/tools/go/bin:$PATH"
+sdk="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+tools="$sdk/build-tools/36.0.0"
+platform="$sdk/platforms/android-37.0/android.jar"
+out="$PWD/.build/android"
+mkdir -p "$out"
+if [[ ! -f "$out/zxing.jar" ]]; then
+    curl -fsSL https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.4/core-3.5.4.jar -o "$out/zxing.jar"
+fi
+echo "71de5d89341b5fcf5dd89da7f44e84d825d0e084cdf3ec77c9abe26b0f0ceb13  $out/zxing.jar" | shasum -a 256 -c -
+work="$(mktemp -d "$out/build.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/classes" "$work/dex"
+javac --release 11 -encoding UTF-8 -classpath "$platform:$out/zxing.jar" -d "$work/classes" android/src/local/relay/companion/*.java
+"$tools/aapt2" link -I "$platform" --manifest android/AndroidManifest.xml -o "$work/app.apk"
+"$tools/d8" --min-api 30 --lib "$platform" --output "$work/dex" "$work"/classes/local/relay/companion/*.class "$out/zxing.jar"
+(cd "$work/dex" && zip -q -0 ../app.apk classes*.dex)
+"$tools/zipalign" -p 4 "$work/app.apk" "$work/aligned.apk"
+if [[ ! -f "$out/debug.jks" ]]; then
+    umask 077
+    keytool -genkeypair -keystore "$out/debug.jks" -storepass android -keypass android -alias relaydev \
+        -dname "CN=Relay Local Development" -keyalg RSA -keysize 3072 -validity 3650
+fi
+"$tools/apksigner" sign --ks "$out/debug.jks" --ks-pass pass:android --out "$out/Relay-Companion.apk" "$work/aligned.apk"
+"$tools/apksigner" verify --verbose "$out/Relay-Companion.apk"
+echo "$out/Relay-Companion.apk"
+if [[ "${1:-}" == test ]]; then
+    javac --release 11 -encoding UTF-8 -cp "$work/classes" -d "$work/classes" android/tests/TransportCheck.java
+    (cd bridge && RELAY_JAVA_TEST="$work/classes" go test -count=1 -race -v ./cmd/relay-phone)
+fi

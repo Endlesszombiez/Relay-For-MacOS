@@ -1,0 +1,69 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PATH="$PWD/.build/tools/go/bin:$PATH"
+export GOTOOLCHAIN=local
+app="${RELAY_BUILD_DIR:-$PWD/.build}/Relay.app"
+contents="$app/Contents"
+helper="$contents/Helpers/relay-bridge"
+guest="$contents/Helpers/relay-guest"
+phone="$contents/Helpers/relay-phone"
+
+if [[ "${1:-}" == setup ]]; then
+    if [[ "$(uname -m)" != arm64 ]]; then
+        echo "Install Go 1.26 or later for your architecture." >&2
+        exit 1
+    fi
+    if [[ ! -x .build/tools/go/bin/go ]]; then
+        mkdir -p .build/tools
+        archive="$(mktemp)"
+        trap 'rm -f "$archive"' EXIT
+        curl -fsSL https://go.dev/dl/go1.27.5.darwin-arm64.tar.gz -o "$archive"
+        echo "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0  $archive" | shasum -a 256 -c -
+        tar -C .build/tools -xzf "$archive"
+    fi
+    go version
+    exit
+fi
+
+if ! command -v go >/dev/null; then
+    echo "Install Go 1.26+ or run ./scripts/relay setup on Apple silicon." >&2
+    exit 1
+fi
+
+build() {
+    swift build --product Relay
+    mkdir -p "$contents"/{MacOS,Helpers,Resources}
+    (cd bridge && go build -mod=readonly -trimpath -o "$helper" ./cmd/relay-bridge)
+    (cd bridge && go build -mod=readonly -trimpath -o "$guest" ./cmd/relay-guest)
+    (cd bridge && go build -mod=readonly -trimpath -o "$phone" ./cmd/relay-phone)
+    install -m 755 "$(swift build --show-bin-path)/Relay" "$contents/MacOS/Relay"
+    local plist="$contents/Info.plist"
+    plutil -create xml1 "$plist"
+    plutil -insert CFBundleExecutable -string Relay "$plist"
+    plutil -insert CFBundleIdentifier -string "${RELAY_BUNDLE_ID:-local.relay.mac.demo}" "$plist"
+    plutil -insert CFBundleName -string Relay "$plist"
+    plutil -insert CFBundleDisplayName -string "${RELAY_DISPLAY_NAME:-Relay}" "$plist"
+    plutil -insert CFBundlePackageType -string APPL "$plist"
+    plutil -insert CFBundleShortVersionString -string 0.3.1 "$plist"
+    plutil -insert CFBundleVersion -string 4 "$plist"
+    plutil -insert NSLocalNetworkUsageDescription -string "Receive Google Messages notification previews from your paired phone on this local network." "$plist"
+    plutil -insert LSMinimumSystemVersion -string 14.0 "$plist"
+    codesign --force --sign - "$helper"
+    codesign --force --sign - "$guest"
+    codesign --force --sign - "$phone"
+    codesign --force --sign - "$app"
+    codesign --verify --strict --deep "$app"
+    echo "$app"
+}
+
+case "${1:-build}" in
+    build) build ;;
+    run) build; open "$app" ;;
+    test)
+        build
+        (cd bridge && go mod verify && go test -mod=readonly -race ./...)
+        RELAY_TEST_HELPER="$helper" swift test
+        ;;
+    *) echo "Usage: $0 [setup|build|run|test]" >&2; exit 2 ;;
+esac
