@@ -11,6 +11,18 @@ import (
 	"relay.local/bridge/internal/tunnel"
 )
 
+func serverKey(legacyPath string) (tunnel.Key, error) {
+	if value, ok := os.LookupEnv("RELAY_KEY"); ok {
+		return tunnel.ParseKey(value)
+	}
+	// Older Compose deployments may pull the new image with only a mounted secret.
+	data, err := os.ReadFile(legacyPath)
+	if err != nil {
+		return tunnel.Key{}, err
+	}
+	return tunnel.ParseKey(strings.TrimSpace(string(data)))
+}
+
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "health" {
 		c, err := net.DialTimeout("tcp", "127.0.0.1:8443", time.Second)
@@ -20,10 +32,9 @@ func main() {
 		c.Close()
 		return
 	}
-	data, err := os.ReadFile("/run/secrets/relay_key")
-	key, invalid := tunnel.ParseKey(strings.TrimSpace(string(data)))
-	if err != nil || invalid != nil {
-		fmt.Fprintln(os.Stderr, "Set relay_key to 32 random hex-encoded bytes")
+	key, err := serverKey("/run/secrets/relay_key")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Set RELAY_KEY to 64 random hexadecimal characters")
 		os.Exit(1)
 	}
 	l, err := net.Listen("tcp", ":8443")

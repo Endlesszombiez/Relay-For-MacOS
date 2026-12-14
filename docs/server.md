@@ -16,24 +16,30 @@ GitHub [defaults new container packages to private](https://docs.github.com/en/p
 
 ## Set up on your Docker host
 
-1. Use a current Docker Engine with Compose v2 or later and OpenSSL. Copy the Compose file into its own directory, extract the server bundle or use the repository root. Run the following from the directory containing `compose.yaml` as a non-root user with access to Docker. The key is for this server only. The script creates a new key only when one does not exist.
+1. Use Docker Compose v2 or later. Put `compose.yaml` in its own directory or use the server bundle. Set **`RELAY_KEY`** in your deployment environment or in a private `.env` beside the Compose file. Generate a random 64-character hexadecimal key with `openssl rand -hex 32`. If you already have a key, reuse its value. For a fresh installation, these commands fill in [`.env.example`](../.env.example) without displaying the key or replacing an existing `.env`.
 
    ```sh
    umask 077
-   if [ ! -e relay.key ]; then openssl rand -hex 32 > relay.key; fi
-   chmod 600 relay.key
-   export RELAY_UID="$(id -u)" RELAY_GID="$(id -g)"
-   export RELAY_BIND=127.0.0.1
+   if [ ! -e .env ]; then
+     awk '/^RELAY_KEY=$/ {next} {print}' .env.example > .env
+     printf 'RELAY_KEY=' >> .env
+     openssl rand -hex 32 >> .env
+   fi
+   docker compose config --quiet
    docker compose pull
    docker compose up -d
    docker compose ps
    ```
 
-2. Wait for the health check. The default binding is loopback only. To let both devices connect, set `RELAY_BIND` to the host's reachable network interface IPv4 address and run `docker compose up -d` again in the same shell. For example, with an existing private VPN, choose its address. Use an address actually assigned to the host. Keep the same UID, GID and bind settings on subsequent updates. Compose can load them from a private `.env` beside the YAML. Never put the key in that file. If the host uses UID remapping, make sure the container user can read the mounted secret.
+   For a deployment manager such as Portainer, enter `RELAY_KEY` and its value directly in the stack environment. No key file or volume is required. Keep the value private. Docker inspection and expanded Compose configuration can reveal it. Use `docker compose config --quiet` to validate without printing it.
+
+   **Upgrading from a file** — Set `RELAY_KEY` to the 64 characters from your existing `relay.key`, remove `RELAY_KEY_FILE` from your settings, and deploy the new Compose file and updated image together. The server still accepts the old mounted secret when the variable is absent for compatibility with older Compose deployments. An explicitly empty or malformed value fails.
+
+2. Wait for the health check. The default binding is loopback only. To let both devices connect, set `RELAY_BIND` to a reachable IPv4 address assigned to the Docker host, such as its private VPN address, and run `docker compose up -d` again.
 
 3. Permit **TCP 8443** only where needed at the host and upstream firewall. For a VPS, restrict access to trusted networks when possible. The service uses a binary TCP protocol. An HTTP proxy or HTTPS URL will not work. The host needs no web server or public certificate. For hosts behind carrier NAT use a reachable VPS or a private VPN. A public endpoint exposes traffic metadata and can be disrupted by connection floods. This is an unaudited personal prototype.
 
-4. Transfer the contents of `relay.key` to your Mac privately, for example using your password manager. In Relay choose **Server · 5G**, enter your hostname or IPv4 address with port (for example `relay.example.com:8443`) and the 64 hexadecimal characters. Choose **Create pairing code**. Keep the QR private. It expires in five minutes. Neither the server key nor the pairing is saved in Relay settings.
+4. Transfer the value of `RELAY_KEY` to your Mac privately, for example using your password manager. In Relay choose **Server · 5G**, enter your hostname or IPv4 address with port (for example `relay.example.com:8443`) and the 64 hexadecimal characters. Choose **Create pairing code**. Keep the QR private. It expires in five minutes. Neither the server key nor the pairing is saved in Relay settings.
 
 5. On the Galaxy turn off Wi-Fi to test mobile data. Scan the QR with Relay Companion and tap **Send a test to the Mac**. Confirm the new count and timestamp in the Mac sidebar. No SMS is sent. For a second test choose **Allow Mac messaging**, leave direct SMS off and use **⌘N → Google Messages draft**. Discard the draft on the phone. Enable notification sharing only if you want alerts and reply actions.
 
@@ -43,7 +49,7 @@ GitHub [defaults new container packages to private](https://docs.github.com/en/p
 
 The workflow runs server tests and starts the container with a temporary key for its health check. Pull requests only verify the build. Changes to the server, Compose files or workflow on `main` publish `latest`. Pushing a tag such as `v0.4.0` publishes that exact tag and leaves `latest` unchanged. Published builds also have a `sha-<full-commit-id>` tag. To rebuild manually, select **Actions → Relay server image → Run workflow** on `main`. The publish job uses GitHub's built-in token with package write permission. No personal access token or server key belongs in the workflow.
 
-To update the server, keep the original UID, GID, bind address and secret file. Run `docker compose pull && docker compose up -d`. To select a specific build, set `RELAY_TAG` to an existing version or commit tag in the shell or Compose environment file first. Replacing the running container interrupts active connections.
+To update the server, keep the same `RELAY_KEY` and `RELAY_BIND`. Run `docker compose pull && docker compose up -d`. To select a specific build, set `RELAY_TAG` to an existing version or commit tag in the shell or Compose environment file first. Replacing the running container interrupts active connections.
 
 ### Build from source
 
@@ -56,7 +62,7 @@ docker compose up --build -d
 
 ## Operation and privacy
 
-- Run `docker compose logs --tail 20 relay` to check startup errors. Check the host's port and firewall if pairing times out. Use automatic time on both devices. Check the secret file is readable by the configured UID if the service restarts. The server reads the file at startup.
-- Stop with `docker compose down`. To rotate the secret, stop the service, generate a fresh 32-byte hex key with restrictive permissions, start again and pair using the new key. Remove old copies. Keep the key out of source control, Docker build contexts and support requests.
+- Run `docker compose logs --tail 20 relay` to check startup errors. Check the host's port and firewall if pairing times out. Use automatic time on both devices. If the service restarts, verify that `RELAY_KEY` contains exactly 64 hexadecimal characters.
+- Stop with `docker compose down`. To rotate the secret, replace `RELAY_KEY` with a new value from `openssl rand -hex 32`, run `docker compose up -d` and pair using the new key. Remove old copies. Keep the key out of source control, Docker build contexts and support requests.
 - The server authenticates each connection with a fresh random challenge and HMAC-SHA256. The Mac gets a random room and derives a phone credential scoped to that room. Only the Mac can register a waiting socket. The QR also pins an ephemeral TLS 1.3 certificate and contains a one-time invitation. Pairing credentials, previews, reply actions and messages travel inside that encrypted connection. The server sees addresses, a random room identifier, timing and traffic sizes. It has no message database, offline queue or destination dialing feature.
 - The server is a non-root, read-only container with 128 connection slots. The test command in the full repository, `./scripts/server-test`, uses a disposable key and a random loopback port on a local Docker engine. It requires Compose with support for `!override`, plus the Android and Go build prerequisites. It sends synthetic data only.

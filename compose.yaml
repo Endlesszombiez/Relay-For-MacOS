@@ -5,8 +5,8 @@ services:
     restart: unless-stopped
     ports:
       - "${RELAY_BIND:-127.0.0.1}:8443:8443/tcp"
-    secrets:
-      - relay_key
+    environment:
+      RELAY_KEY: "${RELAY_KEY:?Set RELAY_KEY to 64 random hexadecimal characters}"
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -17,6 +17,3 @@ services:
       interval: 30s
       timeout: 3s
       retries: 3
-secrets:
-  relay_key:
-    file: ${RELAY_KEY_FILE:-./relay.key}

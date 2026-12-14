@@ -39,23 +39,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check Compose configuration
-        run: |
-          docker compose config --quiet
-          docker compose -f compose.yaml -f compose.build.yaml config --quiet
-
-      - name: Build and check the server with a temporary key
+      - name: Validate Compose and check the server with a temporary key
         shell: bash
         run: |
           set -euo pipefail
+          RELAY_KEY=$(openssl rand -hex 32)
+          echo "::add-mask::$RELAY_KEY"
+          export RELAY_KEY
+          docker compose config --quiet
           export COMPOSE_FILE=compose.yaml:compose.build.yaml
-          export RELAY_KEY_FILE="$RUNNER_TEMP/relay.key"
-          RELAY_UID=$(id -u)
-          RELAY_GID=$(id -g)
-          export RELAY_UID RELAY_GID
-          umask 077
-          openssl rand -hex 32 > "$RELAY_KEY_FILE"
-          trap 'docker compose down; rm -f "$RELAY_KEY_FILE"' EXIT
+          docker compose config --quiet
+          trap 'docker compose down' EXIT
           docker compose up --build --wait --wait-timeout 90
 
   publish:

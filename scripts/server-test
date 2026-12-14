@@ -4,8 +4,8 @@ cd "$(dirname "$0")/.."
 docker compose version >/dev/null
 mkdir -p .build
 work="$(mktemp -d "$PWD/.build/docker-test.XXXXXX")"
-export RELAY_KEY_FILE="$work/key" RELAY_BIND=127.0.0.1
-export RELAY_UID="$(id -u)" RELAY_GID="$(id -g)"
+RELAY_KEY="$(openssl rand -hex 32)"
+export RELAY_KEY RELAY_BIND=127.0.0.1
 export COMPOSE_PROJECT_NAME="relaytest$$"
 compose=(docker compose -f compose.yaml -f compose.build.yaml -f "$work/test.yaml")
 cleanup() {
@@ -15,7 +15,6 @@ cleanup() {
 }
 trap cleanup EXIT
 umask 077
-openssl rand -hex 32 > "$RELAY_KEY_FILE"
 cat > "$work/test.yaml" <<'YAML'
 services:
   relay:
@@ -26,5 +25,5 @@ YAML
 RELAY_DOCKER_TEST="$("${compose[@]}" port relay 8443)"
 [[ "$RELAY_DOCKER_TEST" == 127.0.0.1:* ]] || exit 1
 export RELAY_DOCKER_TEST
-export RELAY_TEST_SECRET="$(cat "$RELAY_KEY_FILE")"
+export RELAY_TEST_SECRET="$RELAY_KEY"
 ./scripts/android test
