@@ -1,6 +1,6 @@
 # Relay server for 5G
 
-Relay for Mac 0.5.0 and Relay Companion 0.4 support **Server · 5G** over `wss://messages.thecolony.cloud/relay` (port 443). Both devices initiate outbound connections. The existing **Local Wi-Fi** mode still works directly without Docker. For a private TCP broker, explicitly enter `host:8443` on the Mac. WSS never falls back to TCP.
+Relay for Mac 0.5.0 and Relay Companion 0.4 support **Server · 5G** over `wss://messages.thecolony.cloud/relay` (port 443). Cloudflare accepts public WSS on port 443. The Docker origin listens for private HTTP upgrades on port 8180. Both devices initiate outbound connections. The existing **Local Wi-Fi** mode still works directly without Docker. For a private TCP broker, explicitly enter `host:8443` on the Mac. WSS never falls back to TCP.
 
 ## Stage before routing traffic
 
@@ -8,7 +8,7 @@ The public endpoint will need the updated server, the new Compose settings and a
 
 - From the full repository, run `./scripts/relay test`, then `RELAY_TEST_KEEPALIVE=1 ./scripts/android test`. The second command uses the companion's Java code on the JVM. A local HTTPS reverse proxy stands in for Cloudflare and forwards to a private HTTP origin. Only the test processes trust the test certificate. The tests also check rejection before trusting that certificate.
 - With Docker available, run `RELAY_TEST_KEEPALIVE=1 ./scripts/server-test` for a disposable Compose project with random loopback ports and a temporary key. The tests cover direct Wi-Fi, the raw broker and WSS through the staged edge. Do not reuse a production key. The image workflow separately checks HTTP 101, the greeting and authenticated synthetic traffic against the built container.
-- For a separate staging stack on the same host, use a different project name and loopback host ports. For example, use `RELAY_WS_PORT=18080`, `RELAY_TCP_PORT=18443` and `RELAY_BIND=127.0.0.1` with a new key. Keep the staging project off the production tunnel. Confirm the log entries for both listeners before a rollout.
+- For a separate staging stack on the same host, use a different project name and loopback host ports. For example, use `RELAY_WS_PORT=18180`, `RELAY_TCP_PORT=18443` and `RELAY_BIND=127.0.0.1` with a new key. Keep the staging project off the production tunnel. Confirm the log entries for both listeners before a rollout.
 
 ## Pull the GitHub image
 
@@ -43,7 +43,7 @@ GitHub [defaults new container packages to private](https://docs.github.com/en/p
 
    **Upgrading from a file** — Set `RELAY_KEY` to the 64 characters from your existing `relay.key`, remove `RELAY_KEY_FILE` from your settings, and deploy the new Compose file and updated image together. The server still accepts the old mounted secret when the variable is absent for compatibility with older Compose deployments. An explicitly empty or malformed value fails.
 
-2. Confirm the container is healthy and the logs list the WebSocket origin on 8080 and raw TCP on 8443. Both host mappings default to loopback. Leave them private for Tunnel. `RELAY_BIND` and `RELAY_TCP_PORT` affect only the raw TCP mapping. If replacing an older configuration, check for a leftover `RELAY_BIND=0.0.0.0` before starting.
+2. For an existing deployment, update the image and Compose file together. Set `RELAY_WS_PORT=8180` in the stack environment or remove the override to use the default. Recreate the container so Docker applies the port mapping. Confirm the container is healthy and the logs list the WebSocket origin on 8180 and raw TCP on 8443. Both host mappings default to loopback. Leave them private for Tunnel. `RELAY_BIND` and `RELAY_TCP_PORT` affect only the raw TCP mapping. If replacing an older configuration, check for a leftover `RELAY_BIND=0.0.0.0` before starting.
 
 3. For the remote route, use the [hostname instructions below](#route-only-messagesthecolonycloud). No inbound router port or public Docker port is necessary with an existing Cloudflare Tunnel. For a separate private TCP setup, bind only to the intended private interface and use its reachable host and TCP port.
 
@@ -57,14 +57,14 @@ GitHub [defaults new container packages to private](https://docs.github.com/en/p
 
 These are rollout instructions for the existing hostname. Staging does not apply them. Save the current route for rollback. Keep the current DNS, router ports, unrelated hostnames and catch-all rules unchanged.
 
-1. In the existing [Cloudflare Tunnel published application](https://developers.cloudflare.com/tunnel/reference/origin-parameters/), scope the route to **`messages.thecolony.cloud`** and the exact path **`^/relay$`**. Point its service at the private **HTTP** listener. When `cloudflared` runs on the Docker host use `http://127.0.0.1:8080` (or the selected host port). If `cloudflared` runs in another container on a shared private Docker network, use `http://relay:8080` with the correct service name or network alias. Container loopback refers to that container alone.
+1. In the existing [Cloudflare Tunnel published application](https://developers.cloudflare.com/tunnel/reference/origin-parameters/), scope the route to **`messages.thecolony.cloud`** and the exact path **`^/relay$`**. Point its service at the private **HTTP** listener. When `cloudflared` runs on the Docker host use `http://127.0.0.1:8180` (or the selected host port). If `cloudflared` runs in another container on a shared private Docker network, use `http://relay:8180` with the correct service name or network alias. Container loopback refers to that container alone.
 2. Preserve the request path and [WebSocket upgrade](https://developers.cloudflare.com/network/websockets/). Keep HTTP/1.1 to the origin. Avoid login redirects or interactive challenges on this native endpoint. The broker checks authentication after the upgrade. Port 8443 speaks the existing server-first binary protocol and cannot handle an HTTP upgrade.
 3. For locally managed tunnels, the matching entry below belongs inside the existing `ingress` list, ahead of broader rules. Replace the old Relay mapping for that hostname. Retain all unrelated routes and the existing final fallback. For dashboard-managed tunnels use the equivalent hostname, path, service type and URL fields instead of replacing the entire configuration.
 
    ```yaml
    - hostname: messages.thecolony.cloud
      path: ^/relay$
-     service: http://127.0.0.1:8080
+     service: http://127.0.0.1:8180
    ```
 
 4. The built-in listener serves HTTP on a private hop. Use a verified HTTPS origin proxy if that hop must cross an untrusted network. Set the origin service to its HTTPS address, configure `originServerName` to match its certificate and use `caPool` for a private CA. Keep `noTLSVerify` false. Both clients verify the public WSS certificate and hostname. The Mac's QR-pinned TLS session remains inside the WebSocket.
@@ -99,7 +99,7 @@ On the Docker host, follow the container logs while clicking **Create pairing co
 docker compose logs --follow --since 2m relay
 ```
 
-The updated server writes timestamped events to standard error. Look for `msg=listening port=8080 protocol=websocket path=/relay` and `msg=listening port=8443 protocol=tcp` at startup. Use the `id` field to follow a socket until the container restarts. An external connection logs immediately. Loopback health checks stay quiet.
+The updated server writes timestamped events to standard error. Look for `msg=listening port=8180 protocol=websocket path=/relay` and `msg=listening port=8443 protocol=tcp` at startup. Use the `id` field to follow a socket until the container restarts. An external connection logs immediately. Loopback health checks stay quiet.
 
 | Log event | Meaning |
 | --- | --- |

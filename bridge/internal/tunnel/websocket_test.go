@@ -24,7 +24,7 @@ func stage(t *testing.T) (context.Context, string, Key) {
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	if address := os.Getenv("RELAY_WS_STAGE"); address != "" {
 		t.Cleanup(cancel)
-		if address != "ws://127.0.0.1:8080/relay" {
+		if address != "ws://127.0.0.1:8180/relay" {
 			t.Fatal("CI staging must use loopback")
 		}
 		key, err := ParseKey(os.Getenv("RELAY_KEY"))

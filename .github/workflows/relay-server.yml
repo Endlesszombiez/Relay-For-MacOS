@@ -53,7 +53,7 @@ jobs:
           docker compose config --quiet
           trap 'docker compose down' EXIT
           docker compose up --build --wait --wait-timeout 90
-          (cd bridge && RELAY_WS_STAGE=ws://127.0.0.1:8080/relay go test -count=1 -run '^TestUpgradeAndBinaryStream$' ./internal/tunnel)
+          (cd bridge && RELAY_WS_STAGE=ws://127.0.0.1:8180/relay go test -count=1 -run '^TestUpgradeAndBinaryStream$' ./internal/tunnel)
 
   publish:
     needs: verify

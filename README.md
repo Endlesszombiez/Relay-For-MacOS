@@ -10,7 +10,7 @@ Search the current session or open a password-encrypted copy you saved. Historic
 
 ## Docker server
 
-Remote connections default to `wss://messages.thecolony.cloud/relay`. The [staging and routing guide](docs/server.md) covers the private WebSocket origin and the existing TCP option. After the first successful [GitHub Actions build](.github/workflows/relay-server.yml), pull the Linux AMD64 or ARM64 image with `docker pull ghcr.io/endlesszombiez/relay-server:latest`. [Server setup](docs/server.md) covers private package login, Compose, pairing keys and local builds.
+Remote connections default to `wss://messages.thecolony.cloud/relay` on port 443. Docker exposes the private WebSocket origin on loopback port 8180. The [staging and routing guide](docs/server.md) covers the private WebSocket origin and the existing TCP option. After the first successful [GitHub Actions build](.github/workflows/relay-server.yml), pull the Linux AMD64 or ARM64 image with `docker pull ghcr.io/endlesszombiez/relay-server:latest`. [Server setup](docs/server.md) covers private package login, Compose, pairing keys and local builds.
 
 ## Build and run
 

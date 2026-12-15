@@ -53,9 +53,9 @@ func main() {
 		slog.Error("listen_failed", "port", 8443, "error", err)
 		os.Exit(1)
 	}
-	origin, err := net.Listen("tcp", ":8080")
+	origin, err := net.Listen("tcp", ":8180")
 	if err != nil {
-		slog.Error("listen_failed", "port", 8080, "error", err)
+		slog.Error("listen_failed", "port", 8180, "error", err)
 		os.Exit(1)
 	}
 	ctx := context.Background()
@@ -65,7 +65,7 @@ func main() {
 	failures := make(chan error, 2)
 	go func() { failures <- httpServer.Serve(netutil.LimitListener(origin, 128)) }()
 	go func() { failures <- b.ServeTCP(ctx, l) }()
-	slog.Info("listening", "port", 8080, "protocol", "websocket", "path", "/relay")
+	slog.Info("listening", "port", 8180, "protocol", "websocket", "path", "/relay")
 	slog.Info("listening", "port", 8443, "protocol", "tcp")
 	if err := <-failures; err != nil {
 		slog.Error("accept_failed", "error", err)
