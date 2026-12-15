@@ -60,6 +60,31 @@ export COMPOSE_FILE=compose.yaml:compose.build.yaml
 docker compose up --build -d
 ```
 
+## See whether a connection reaches Relay
+
+On the Docker host, follow the container logs while clicking **Create pairing code** on the Mac. In Portainer you can also open the Relay container and select **Logs**.
+
+```sh
+docker compose logs --follow --since 2m relay
+```
+
+The updated server writes timestamped events to standard error. Look for `msg=listening port=8443` at startup. Use the `id` field to follow a socket until the container restarts. An external connection logs immediately. Loopback health checks stay quiet.
+
+| Log event | Meaning |
+| --- | --- |
+| No new `connected` event | Verify the running image includes logging. Check the DNS record, TCP forwarding, firewall and `RELAY_BIND`. The default loopback binding is only reachable locally. |
+| `connected` | The broker accepted a TCP socket. Any client can generate this event. |
+| `handshake_failed` | The handshake timed out, closed early or used a different protocol. Check the stage and reason. |
+| `auth_failed` with `role=mac` | The server received a Mac authentication attempt. Compare the Mac key with the running container's `RELAY_KEY` privately. |
+| `authenticated` followed by `waiting_for_phone` | The Mac authenticated. A new waiting socket every 45 seconds is normal. |
+| `auth_failed` with `role=phone` | Check that the phone scanned the current QR and both devices reach the same server. |
+| `match_failed` with `no_waiting_mac` | The phone authenticated but no Mac was available for that session. |
+| `tunnel_open` and `tunnel_closed` | The broker matched two sockets. Many operations use short connections. These events do not confirm message delivery. |
+
+Relay sends the first 32 bytes immediately after TCP connects. A proxy waiting for an HTTPS request can leave both sides waiting. [Cloudflare's standard proxy treats port 8443 as HTTPS](https://developers.cloudflare.com/fundamentals/reference/network-ports/). For Relay, use a private VPN address, a direct DNS-only hostname with appropriate firewall rules, or a proxy configured for raw TCP. A public DNS-only record reveals the origin address.
+
+Connection logs record timing, socket numbers, roles and fixed status codes. They omit IP addresses, key material, room identifiers, phone numbers and message content. Limit access to the logs since they show activity times.
+
 ## Operation and privacy
 
 - Run `docker compose logs --tail 20 relay` to check startup errors. Check the host's port and firewall if pairing times out. Use automatic time on both devices. If the service restarts, verify that `RELAY_KEY` contains exactly 64 hexadecimal characters.

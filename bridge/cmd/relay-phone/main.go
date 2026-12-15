@@ -15,6 +15,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -73,7 +74,17 @@ func main() {
 		}
 		listener, err = tunnel.New(ctx, cfg.Address, cfg.Secret)
 		if err != nil {
-			_ = out.Encode(event{Kind: "server_error"})
+			kind := "server_unreachable"
+			var dns *net.DNSError
+			switch {
+			case errors.As(err, &dns):
+				kind = "server_dns"
+			case errors.Is(err, tunnel.ErrGreeting):
+				kind = "server_greeting"
+			case errors.Is(err, tunnel.ErrAuthentication):
+				kind = "server_auth"
+			}
+			_ = out.Encode(event{Kind: kind})
 			return
 		}
 	} else {

@@ -178,8 +178,14 @@ public final class PhoneSession {
 
     func apply(_ event: PhoneEvent) {
         switch event.kind {
-        case "server_error":
-            fail("Couldn’t authenticate with your server. Check the address, port and key.")
+        case "server_dns":
+            fail("Couldn’t resolve the server name. Check the hostname and DNS settings.")
+        case "server_unreachable", "server_error":
+            fail("Couldn’t connect to the server. Check the TCP port, Docker binding and firewall.")
+        case "server_greeting":
+            fail("TCP connected, but the Relay greeting never arrived. Check that your proxy forwards raw TCP and that the port reaches Relay.")
+        case "server_auth":
+            fail("The server didn’t confirm authentication. Check RELAY_KEY and look for auth_failed in the container logs.")
         case "online" where state == .paired:
             channel = event.id
             sms = event.sms == true

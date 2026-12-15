@@ -77,27 +77,34 @@ func (l *Listener) Close() error {
 	return nil
 }
 
+// Separate reachability from authentication. A TCP proxy can accept the
+// connection without ever forwarding the server's opening challenge.
+var (
+	ErrGreeting       = errors.New("missing relay challenge")
+	ErrAuthentication = errors.New("relay authentication not confirmed")
+)
+
 func (l *Listener) register() (net.Conn, error) {
 	c, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(l.ctx, "tcp", l.address)
 	if err != nil {
 		return nil, err
 	}
 	c.SetDeadline(time.Now().Add(6 * time.Second))
-	var nonce Key
-	if _, err = io.ReadFull(c, nonce[:]); err == nil {
-		proof := mac(l.master, 'M', l.room[:], nonce[:])
-		_, err = c.Write(append(append([]byte{'M'}, l.room[:]...), proof[:]...))
-		if err == nil {
-			var ack Key
-			_, err = io.ReadFull(c, ack[:])
-			expected := mac(l.master, 'A', l.room[:], nonce[:])
-			if err == nil && hmac.Equal(ack[:], expected[:]) {
-				return c, nil
-			}
-		}
+	var nonce, ack Key
+	if _, err = io.ReadFull(c, nonce[:]); err != nil {
+		c.Close()
+		return nil, ErrGreeting
 	}
-	c.Close()
-	return nil, errors.New("registration failed")
+	proof := mac(l.master, 'M', l.room[:], nonce[:])
+	if _, err = c.Write(append(append([]byte{'M'}, l.room[:]...), proof[:]...)); err == nil {
+		_, err = io.ReadFull(c, ack[:])
+	}
+	expected := mac(l.master, 'A', l.room[:], nonce[:])
+	if err != nil || !hmac.Equal(ack[:], expected[:]) {
+		c.Close()
+		return nil, ErrAuthentication
+	}
+	return c, nil
 }
 
 func (l *Listener) Accept() (net.Conn, error) {

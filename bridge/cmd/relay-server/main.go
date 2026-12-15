@@ -2,7 +2,8 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"os"
 	"strings"
@@ -29,19 +30,29 @@ func main() {
 		if err != nil {
 			os.Exit(1)
 		}
+		c.SetReadDeadline(time.Now().Add(time.Second))
+		var greeting tunnel.Key
+		_, err = io.ReadFull(c, greeting[:])
 		c.Close()
+		if err != nil {
+			os.Exit(1)
+		}
 		return
 	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	key, err := serverKey("/run/secrets/relay_key")
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "Set RELAY_KEY to 64 random hexadecimal characters")
+		slog.Error("Set RELAY_KEY to 64 random hexadecimal characters")
 		os.Exit(1)
 	}
 	l, err := net.Listen("tcp", ":8443")
 	if err != nil {
+		slog.Error("listen_failed", "port", 8443, "error", err)
 		os.Exit(1)
 	}
-	if tunnel.Serve(context.Background(), l, key) != nil {
+	slog.Info("listening", "port", 8443, "protocol", "tcp")
+	if err := tunnel.Serve(context.Background(), l, key); err != nil {
+		slog.Error("accept_failed", "error", err)
 		os.Exit(1)
 	}
 }

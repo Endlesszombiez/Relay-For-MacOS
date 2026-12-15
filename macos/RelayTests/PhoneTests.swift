@@ -57,6 +57,20 @@ struct PhoneTests {
         #expect(phone.state == .idle && phone.selected == nil && !phone.tested && phone.testCount == 0)
     }
 
+    @Test func serverFailureStages() {
+        for (event, hint) in [("server_dns", "DNS"), ("server_unreachable", "firewall"),
+                              ("server_greeting", "raw TCP"), ("server_auth", "auth_failed")] {
+            let session = PhoneSession()
+            session.apply(PhoneEvent(kind: event))
+            guard case .failed(let message) = session.state else {
+                Issue.record("Missing server error for \(event)")
+                continue
+            }
+            #expect(message.contains(hint))
+            #expect(session.invitation == nil)
+        }
+    }
+
     @Test func brokenReceiver() async throws {
         let phone = PhoneSession(executable: URL(fileURLWithPath: "/nonexistent/relay-phone"))
         phone.start()
