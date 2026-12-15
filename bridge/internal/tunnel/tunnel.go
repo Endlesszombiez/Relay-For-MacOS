@@ -1,4 +1,4 @@
-// Package tunnel pairs two outbound TCP connections. Only the endpoints
+// Package tunnel pairs outbound TCP or WebSocket streams. Only the endpoints
 // terminate the inner, QR-pinned TLS session.
 package tunnel
 
@@ -13,6 +13,8 @@ import (
 	"io"
 	"net"
 	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -46,9 +48,27 @@ type Listener struct {
 	mu           sync.Mutex
 }
 
+func validEndpoint(address string) bool {
+	if strings.HasPrefix(address, "wss://") {
+		if !strings.HasSuffix(address, "/relay") {
+			return false
+		}
+		address = strings.TrimSuffix(strings.TrimPrefix(address, "wss://"), "/relay")
+		if !strings.Contains(address, ":") {
+			address += ":443"
+		}
+	}
+	if !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]{0,150}:[1-9][0-9]{0,4}$`).MatchString(address) {
+		return false
+	}
+	_, port, _ := net.SplitHostPort(address)
+	_, err := strconv.ParseUint(port, 10, 16)
+	return err == nil
+}
+
 func New(ctx context.Context, address, secret string) (*Listener, error) {
 	key, err := ParseKey(secret)
-	if err != nil || !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]{0,150}:[1-9][0-9]{0,4}$`).MatchString(address) {
+	if err != nil || !validEndpoint(address) {
 		return nil, errors.New("invalid server settings")
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -85,7 +105,13 @@ var (
 )
 
 func (l *Listener) register() (net.Conn, error) {
-	c, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(l.ctx, "tcp", l.address)
+	var c net.Conn
+	var err error
+	if strings.HasPrefix(l.address, "wss://") {
+		c, err = dialWebSocket(l.ctx, l.address)
+	} else {
+		c, err = (&net.Dialer{Timeout: 5 * time.Second}).DialContext(l.ctx, "tcp", l.address)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -112,12 +138,14 @@ func (l *Listener) Accept() (net.Conn, error) {
 	c := l.first
 	l.first = nil
 	l.mu.Unlock()
+	delay := time.Second
 	for l.ctx.Err() == nil {
 		if c == nil {
 			c, _ = l.register()
 		}
 		if c != nil {
 			stop := context.AfterFunc(l.ctx, func() { c.Close() })
+			start := time.Now()
 			c.SetReadDeadline(time.Now().Add(55 * time.Second))
 			var b [1]byte
 			_, err := io.ReadFull(c, b[:])
@@ -130,12 +158,16 @@ func (l *Listener) Accept() (net.Conn, error) {
 			}
 			c.Close()
 			c = nil
+			if time.Since(start) > 20*time.Second {
+				delay = time.Second
+			}
 			if err == nil && b[0] == 0 {
 				continue
 			}
 		}
 		select {
-		case <-time.After(time.Second):
+		case <-time.After(delay):
+			delay = min(30*time.Second, 2*delay)
 		case <-l.ctx.Done():
 		}
 	}

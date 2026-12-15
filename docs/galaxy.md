@@ -1,6 +1,6 @@
 # Relay Companion for Galaxy
 
-Relay for Mac 0.4.0 and Relay Companion 0.3 work together on Wi-Fi or through your [Docker server over 5G](server.md). Google Messages stays on your Galaxy. You can start a conversation without first receiving an alert. Sharing alerts and allowing Mac messaging are independent choices. Update both apps and pair again. Closing the old Mac app clears its in-memory previews.
+Relay for Mac 0.5.0 and Relay Companion 0.4 work together on Wi-Fi or through your [Docker server over 5G](server.md). Google Messages stays on your Galaxy. You can start a conversation without first receiving an alert. Sharing alerts and allowing Mac messaging are independent choices. Update both apps and pair again. Closing the old Mac app clears its in-memory previews.
 
 ## First trial
 

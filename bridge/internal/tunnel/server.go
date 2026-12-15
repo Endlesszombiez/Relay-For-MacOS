@@ -9,12 +9,15 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // The broker has no dial path or message queue. Log only per-process socket
 // numbers and fixed status values. Never log addresses, room IDs or wire data.
-type broker struct {
+type Broker struct {
+	slots   chan struct{}
+	next    atomic.Uint64
 	secret  Key
 	mu      sync.Mutex
 	waiting map[Key]chan phone
@@ -25,33 +28,39 @@ type phone struct {
 	id uint64
 }
 
-func Serve(ctx context.Context, l net.Listener, key Key) error {
-	return serve(ctx, l, key, slog.Default())
+func NewBroker(key Key) *Broker {
+	return &Broker{secret: key, waiting: make(map[Key]chan phone), slots: make(chan struct{}, 128)}
 }
 
-func serve(ctx context.Context, l net.Listener, key Key, logger *slog.Logger) error {
-	b := &broker{secret: key, waiting: make(map[Key]chan phone)}
+func Serve(ctx context.Context, l net.Listener, key Key) error {
+	return NewBroker(key).ServeTCP(ctx, l)
+}
+
+func (b *Broker) ServeTCP(ctx context.Context, l net.Listener) error {
 	stop := context.AfterFunc(ctx, func() { l.Close() })
 	defer stop()
-	slots := make(chan struct{}, 128)
-	for id := uint64(1); ; id++ {
+	for {
 		c, err := l.Accept()
 		if err != nil {
 			return err
 		}
-		log := logger.With("id", id)
 		select {
-		case slots <- struct{}{}:
+		case b.slots <- struct{}{}:
 			go func() {
-				defer func() { <-slots }()
-				if !b.handle(ctx, c, id, log) {
-					c.Close()
-				}
+				defer func() { <-b.slots }()
+				b.process(ctx, c, "tcp")
 			}()
 		default:
-			log.Warn("rejected", "reason", "capacity")
+			slog.Warn("rejected", "reason", "capacity")
 			c.Close()
 		}
+	}
+}
+
+func (b *Broker) process(ctx context.Context, c net.Conn, transport string) {
+	id := b.next.Add(1)
+	if !b.handle(ctx, c, id, slog.Default().With("id", id, "transport", transport)) {
+		c.Close()
 	}
 }
 
@@ -67,11 +76,12 @@ func reason(err error) string {
 	}
 }
 
-func (b *broker) handle(ctx context.Context, c net.Conn, id uint64, log *slog.Logger) bool {
+func (b *Broker) handle(ctx context.Context, c net.Conn, id uint64, log *slog.Logger) bool {
 	// A container health check reads the challenge on loopback and closes.
 	// Log external sockets immediately, even if the client never sends a byte.
 	addr, _ := c.RemoteAddr().(*net.TCPAddr)
-	local := addr != nil && addr.IP.IsLoopback()
+	_, ws := c.(*originStream)
+	local := !ws && addr != nil && addr.IP.IsLoopback()
 	if !local {
 		log.Info("connected")
 	}
@@ -157,7 +167,13 @@ func (b *broker) handle(ctx context.Context, c net.Conn, id uint64, log *slog.Lo
 		return false
 	}
 	log.Info("waiting_for_phone")
+	var dropped <-chan struct{}
+	if stream, ok := c.(*originStream); ok {
+		dropped = stream.done
+	}
 	select {
+	case <-dropped:
+		return false
 	case <-ctx.Done():
 		return false
 	case <-time.After(45 * time.Second):

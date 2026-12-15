@@ -9,6 +9,13 @@ import Testing
             #expect(phoneNumber(value) == nil)
         }
         let key = String(repeating: "ab", count: 32)
+        #expect(ServerSettings.defaultEndpoint == "wss://messages.thecolony.cloud/relay")
+        #expect(ServerSettings(address: ServerSettings.defaultEndpoint, secret: key).valid)
+        #expect(ServerSettings(address: "wss://localhost:9443/relay", secret: key).valid)
+        for url in ["ws://example.com/relay", "wss://host/other", "wss://user@host/relay",
+                    "wss://host/relay?x=1", "wss://host:65536/relay"] {
+            #expect(!ServerSettings(address: url, secret: key).valid)
+        }
         #expect(ServerSettings(address: "relay.example.com:8443", secret: key).valid)
         #expect(!ServerSettings(address: "https://relay.example.com:8443", secret: key).valid)
         #expect(!ServerSettings(address: "test:99999", secret: key).valid)

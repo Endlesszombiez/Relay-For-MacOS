@@ -76,9 +76,14 @@ func main() {
 		if err != nil {
 			kind := "server_unreachable"
 			var dns *net.DNSError
+			var certificate *tls.CertificateVerificationError
 			switch {
 			case errors.As(err, &dns):
 				kind = "server_dns"
+			case errors.As(err, &certificate):
+				kind = "server_certificate"
+			case errors.Is(err, tunnel.ErrUpgrade):
+				kind = "server_upgrade"
 			case errors.Is(err, tunnel.ErrGreeting):
 				kind = "server_greeting"
 			case errors.Is(err, tunnel.ErrAuthentication):

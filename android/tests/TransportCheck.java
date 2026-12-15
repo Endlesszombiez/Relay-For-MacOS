@@ -3,12 +3,30 @@ package local.relay.companion;
 import java.io.*;
 import java.net.*;
 import java.util.*;
+import javax.net.ssl.*;
+import java.security.KeyStore;
+import java.security.cert.CertificateFactory;
 
 // Runs on the development JVM against a loopback-only test receiver.
 public final class TransportCheck {
     public static void main(String[] args) throws Exception {
         checkTestLifecycle();
-        String qr = new BufferedReader(new InputStreamReader(System.in)).readLine();
+        BufferedReader input = new BufferedReader(new InputStreamReader(System.in));
+        String qr = input.readLine();
+        if (qr.startsWith("relay2|wss://")) {
+            try { Link.pair(qr); throw new AssertionError("untrusted edge accepted"); }
+            catch (SSLHandshakeException expected) {}
+            byte[] der = Base64.getDecoder().decode(input.readLine());
+            KeyStore roots = KeyStore.getInstance(KeyStore.getDefaultType());
+            roots.load(null, null);
+            roots.setCertificateEntry("loopback",CertificateFactory.getInstance("X.509")
+                    .generateCertificate(new ByteArrayInputStream(der)));
+            TrustManagerFactory tm = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            tm.init(roots);
+            SSLContext stage = SSLContext.getInstance("TLS");
+            stage.init(null,tm.getTrustManagers(),null);
+            SSLContext.setDefault(stage);
+        }
         String[] fields = qr.split("\\|");
         Link link;
         if (fields[0].equals("relay2")) {
@@ -51,6 +69,17 @@ public final class TransportCheck {
         test.start(link::sendTest);
         if (!test.result().startsWith("Mac confirmed")) throw new AssertionError("second test failed");
         StringBuilder seen = new StringBuilder();
+        if (fields[1].startsWith("wss://")) {
+            // Simulate losing the result after the phone has acted. The next
+            // channel must see only a newly submitted command.
+            try {
+                link.commands(false, (op, expiry, to, text) -> {
+                    if (op != 'd' || !text.equals("Hello 🌎")) throw new AssertionError();
+                    throw new UncheckedIOException(new IOException("lost result"));
+                }, () -> true);
+                throw new AssertionError("expected a broken command stream");
+            } catch (UncheckedIOException expected) {}
+        }
         link.commands(false, (op, expiry, to, text) -> {
             if (op != 'd' || !text.equals("Hello 🌎") || !to.equals("+12025550123")) throw new AssertionError();
             seen.append(op);

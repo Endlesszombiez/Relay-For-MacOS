@@ -1,6 +1,6 @@
 FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
 COPY cmd/relay-server ./cmd/relay-server
 COPY internal/tunnel ./internal/tunnel
 RUN CGO_ENABLED=0 go test -mod=readonly ./cmd/relay-server ./internal/tunnel

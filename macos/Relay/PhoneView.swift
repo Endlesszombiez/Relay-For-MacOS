@@ -10,7 +10,7 @@ struct PhoneView: View {
     @State private var compose: ComposeTarget?
     @State private var archive = false
     @State private var remote = false
-    @State private var address = ""
+    @State private var address = ServerSettings.defaultEndpoint
     @State private var secret = ""
     private var server: ServerSettings { ServerSettings(address: address, secret: secret) }
 
@@ -137,9 +137,9 @@ struct PhoneView: View {
                     Text("Server · 5G").tag(true)
                 }.pickerStyle(.segmented).labelsHidden()
                 if remote {
-                    TextField("relay.example.com:8443", text: $address)
+                    TextField("wss://host/relay or host:port", text: $address)
                     SecureField("64-digit hexadecimal server key", text: $secret)
-                    Text("Use your own Relay Docker server. The key is used only for this session.")
+                    Text(address.hasPrefix("wss://") ? "Secure WebSocket · Verify the host before entering your server key." : "Direct TCP · Use a trusted network or VPN. Enter host:port.")
                         .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 } else {
                     Text("Connect both devices to the same trusted Wi-Fi. Scan the code with Relay Companion.")

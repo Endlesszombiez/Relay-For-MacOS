@@ -59,6 +59,7 @@ struct PhoneTests {
 
     @Test func serverFailureStages() {
         for (event, hint) in [("server_dns", "DNS"), ("server_unreachable", "firewall"),
+                              ("server_upgrade", "HTTP 101"), ("server_certificate", "certificate"),
                               ("server_greeting", "raw TCP"), ("server_auth", "auth_failed")] {
             let session = PhoneSession()
             session.apply(PhoneEvent(kind: event))

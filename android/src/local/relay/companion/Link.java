@@ -16,14 +16,24 @@ final class Link {
     private final SSLSocketFactory sockets;
     private final byte[] key;
     private final byte[] room, access;
+    private final boolean webSocket;
 
     static Link pair(String qr) throws Exception {
         String[] fields = qr.split("\\|", -1);
         if (fields.length == 6 && fields[0].equals("relay2")) {
-            if (!fields[1].matches("[a-zA-Z0-9][a-zA-Z0-9.-]{0,150}:[1-9][0-9]{0,4}")) throw new IOException();
-            String[] server = fields[1].split(":");
-            return connect(InetSocketAddress.createUnresolved(server[0], Integer.parseInt(server[1])),
-                    hex(fields[4]), hex(fields[5]), hex(fields[2]), hex(fields[3]));
+            boolean wss = fields[1].startsWith("wss://");
+            String destination = fields[1];
+            if (wss) {
+                if (destination.length() < 13 || !destination.endsWith("/relay")) throw new IOException();
+                destination = destination.substring(6, destination.length()-6);
+                if (!destination.contains(":")) destination += ":443";
+            }
+            if (!destination.matches("[a-zA-Z0-9][a-zA-Z0-9.-]{0,150}:[1-9][0-9]{0,4}")) throw new IOException();
+            String[] server = destination.split(":");
+            int port = Integer.parseInt(server[1]);
+            if (port > 65535) throw new IOException();
+            return connect(InetSocketAddress.createUnresolved(server[0], port),
+                    hex(fields[4]), hex(fields[5]), hex(fields[2]), hex(fields[3]), wss);
         }
         if (fields.length != 4 || !fields[0].equals("relay1")) throw new IOException();
         String[] target = fields[1].split(":", -1);
@@ -42,11 +52,11 @@ final class Link {
     }
 
     static Link connect(InetSocketAddress target, byte[] pin, byte[] invitation) throws Exception {
-        return connect(target, pin, invitation, null, null);
+        return connect(target, pin, invitation, null, null, false);
     }
 
     private static Link connect(InetSocketAddress target, byte[] pin, byte[] invitation,
-                                byte[] room, byte[] access) throws Exception {
+                                byte[] room, byte[] access, boolean webSocket) throws Exception {
         SSLContext context = SSLContext.getInstance("TLSv1.3");
         context.init(null, new TrustManager[]{new X509TrustManager() {
             public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
@@ -61,7 +71,7 @@ final class Link {
                 } catch (GeneralSecurityException e) { throw new CertificateException(); }
             }
         }}, null);
-        Link link = new Link(target, context.getSocketFactory(), room, access);
+        Link link = new Link(target, context.getSocketFactory(), room, access, webSocket);
         try (SSLSocket socket = link.socket()) {
             DataOutputStream out = new DataOutputStream(socket.getOutputStream());
             out.writeByte('P');
@@ -72,7 +82,8 @@ final class Link {
         return link;
     }
 
-    private Link(InetSocketAddress address, SSLSocketFactory sockets, byte[] room, byte[] access) {
+    private Link(InetSocketAddress address, SSLSocketFactory sockets, byte[] room, byte[] access, boolean webSocket) {
+        this.webSocket = webSocket;
         this.room = room;
         this.access = access;
         this.address = address;
@@ -87,6 +98,7 @@ final class Link {
             InetSocketAddress target = address.isUnresolved()
                     ? new InetSocketAddress(address.getHostString(), address.getPort()) : address;
             raw.connect(target, 5000);
+            if (webSocket) raw = WebSocketStream.open(raw, address.getHostString(), address.getPort());
             if (room != null) {
                 byte[] nonce = new byte[32];
                 new DataInputStream(raw.getInputStream()).readFully(nonce);
@@ -94,7 +106,7 @@ final class Link {
                 mac.init(new SecretKeySpec(access, "HmacSHA256"));
                 mac.update((byte)'P');
                 mac.update(room);
-                DataOutputStream proof = new DataOutputStream(raw.getOutputStream());
+                DataOutputStream proof = new DataOutputStream(new BufferedOutputStream(raw.getOutputStream()));
                 proof.writeByte('P');
                 proof.write(room);
                 proof.write(mac.doFinal(nonce));

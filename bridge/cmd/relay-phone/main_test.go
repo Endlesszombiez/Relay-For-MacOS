@@ -4,9 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -19,7 +24,7 @@ import (
 func TestExpiredOrUnauthenticated(t *testing.T) {
 	var output bytes.Buffer
 	r := receiver{output: json.NewEncoder(&output), expires: time.Now().Add(-time.Minute)}
-	for _, op := range []byte{'P', 'T', 'M'} {
+	for _, op := range []byte{'P', 'T', 'M', 'C', 'R'} {
 		b := bytes.NewBuffer(append([]byte{op}, make([]byte, 32)...))
 		r.handle(b)
 		if b.Len() != 0 || output.Len() != 0 || r.paired {
@@ -28,7 +33,7 @@ func TestExpiredOrUnauthenticated(t *testing.T) {
 	}
 	r.paired = true
 	r.key[0] = 9
-	for _, input := range [][]byte{append([]byte{'T'}, make([]byte, 32)...), append([]byte{'M'}, r.key[:]...), append([]byte{'X'}, r.key[:]...)} {
+	for _, input := range [][]byte{append([]byte{'C'}, make([]byte, 32)...), append([]byte{'T'}, make([]byte, 32)...), append([]byte{'M'}, r.key[:]...), append([]byte{'X'}, r.key[:]...)} {
 		b := bytes.NewBuffer(input)
 		r.handle(b)
 		if b.Len() != 0 || output.Len() != 0 {
@@ -42,7 +47,7 @@ func TestJavaCompanion(t *testing.T) {
 	if classes == "" {
 		t.Skip("use scripts/android test for the cross-language test")
 	}
-	for _, mode := range []string{"local", "broker", "docker"} {
+	for _, mode := range []string{"local", "broker", "wss", "docker"} {
 		if mode == "docker" && os.Getenv("RELAY_DOCKER_TEST") == "" {
 			continue
 		}
@@ -51,15 +56,43 @@ func TestJavaCompanion(t *testing.T) {
 }
 
 func checkTransport(t *testing.T, classes, mode string) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 65*time.Second)
 	defer cancel()
 	var listener net.Listener
+	var stageCertificate string
 	var err error
 	if mode == "local" {
 		listener, err = net.Listen("tcp4", "127.0.0.1:0")
 	} else {
 		address := os.Getenv("RELAY_DOCKER_TEST")
 		secret := os.Getenv("RELAY_TEST_SECRET")
+		if mode == "wss" {
+			// Stand in for the private HTTP origin and HTTPS edge. Only this
+			// test trusts the ephemeral loopback certificate on either client.
+			originURL := os.Getenv("RELAY_TEST_ORIGIN")
+			if originURL == "" {
+				secret = strings.Repeat("ab", 32)
+				key, _ := tunnel.ParseKey(secret)
+				origin := httptest.NewServer(tunnel.NewBroker(key).WebSocketHandler(ctx))
+				defer origin.Close()
+				originURL = origin.URL
+			}
+			target, e := url.Parse(originURL)
+			if e != nil || target.Scheme != "http" || target.Hostname() != "127.0.0.1" || target.Port() == "" {
+				t.Fatal("expected a loopback staging origin")
+			}
+			edge := httptest.NewTLSServer(httputil.NewSingleHostReverseProxy(target))
+			defer edge.Close()
+			address = "wss://" + edge.Listener.Addr().String() + "/relay"
+			stageCertificate = base64.StdEncoding.EncodeToString(edge.Certificate().Raw)
+			if bad, e := tunnel.New(ctx, address, secret); e == nil {
+				bad.Close()
+				t.Fatal("untrusted edge accepted")
+			}
+			old := http.DefaultTransport
+			http.DefaultTransport = edge.Client().Transport
+			defer func() { http.DefaultTransport = old }()
+		}
 		if mode == "broker" {
 			server, e := net.Listen("tcp4", "127.0.0.1:0")
 			if e != nil {
@@ -98,7 +131,7 @@ func checkTransport(t *testing.T, classes, mode string) {
 	}
 	invitation := next("invite")
 	cmd := exec.CommandContext(ctx, "java", "-cp", classes, "local.relay.companion.TransportCheck")
-	cmd.Stdin = strings.NewReader(invitation.QR + "\n")
+	cmd.Stdin = strings.NewReader(invitation.QR + "\n" + stageCertificate + "\n")
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -131,6 +164,15 @@ func checkTransport(t *testing.T, classes, mode string) {
 	if online.SMS {
 		t.Fatal("unexpected SMS")
 	}
+	if mode == "wss" {
+		push("draft", "+12025550123", "unknown", 10*time.Second)
+		next("offline")
+		oldID := online.ID
+		online = next("online")
+		if online.ID == oldID {
+			t.Fatal("reused failed channel")
+		}
+	}
 	push("sms", "+12025550123", "rejected", time.Second)
 	push("draft", "+12025550123", "rejected", -time.Second)
 	push("draft", "1;2", "rejected", time.Second)
@@ -144,6 +186,11 @@ func checkTransport(t *testing.T, classes, mode string) {
 	}
 	if stale := next("result"); stale.Text != "offline" || stale.ID != "stale" {
 		t.Fatal("stale command crossed reconnect")
+	}
+	if mode == "wss" && os.Getenv("RELAY_TEST_KEEPALIVE") == "1" {
+		// Exercise two application heartbeats plus the WebSocket ping/pong
+		// deadline before submitting the next synthetic command.
+		time.Sleep(30 * time.Second)
 	}
 	if !online.SMS {
 		t.Fatal("missing SMS")

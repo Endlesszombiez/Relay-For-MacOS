@@ -5,9 +5,12 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"time"
+
+	"golang.org/x/net/netutil"
 
 	"relay.local/bridge/internal/tunnel"
 )
@@ -50,8 +53,21 @@ func main() {
 		slog.Error("listen_failed", "port", 8443, "error", err)
 		os.Exit(1)
 	}
+	origin, err := net.Listen("tcp", ":8080")
+	if err != nil {
+		slog.Error("listen_failed", "port", 8080, "error", err)
+		os.Exit(1)
+	}
+	ctx := context.Background()
+	b := tunnel.NewBroker(key)
+	httpServer := &http.Server{Handler: b.WebSocketHandler(ctx), ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout: 10 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 16384}
+	failures := make(chan error, 2)
+	go func() { failures <- httpServer.Serve(netutil.LimitListener(origin, 128)) }()
+	go func() { failures <- b.ServeTCP(ctx, l) }()
+	slog.Info("listening", "port", 8080, "protocol", "websocket", "path", "/relay")
 	slog.Info("listening", "port", 8443, "protocol", "tcp")
-	if err := tunnel.Serve(context.Background(), l, key); err != nil {
+	if err := <-failures; err != nil {
 		slog.Error("accept_failed", "error", err)
 		os.Exit(1)
 	}

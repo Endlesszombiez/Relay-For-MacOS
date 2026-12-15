@@ -138,7 +138,7 @@ func TestConnectionDiagnostics(t *testing.T) {
 			}
 			defer server.Close()
 			var output bytes.Buffer
-			b := broker{}
+			b := Broker{}
 			rand.Read(b.secret[:])
 			logger := slog.New(slog.NewTextHandler(&output, nil)).With("id", 7)
 			done := make(chan bool, 1)

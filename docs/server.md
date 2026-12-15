@@ -1,6 +1,14 @@
 # Relay server for 5G
 
-Use **Server · 5G** when the Mac and Galaxy are on different networks. Both apps make outbound TCP connections. The Docker host must be reachable from both devices, for example through a private VPN on your phone and Mac, or via a publicly reachable VPS. No inbound port is required on either device. **Local Wi-Fi** still works without a server.
+Relay for Mac 0.5.0 and Relay Companion 0.4 support **Server · 5G** over `wss://messages.thecolony.cloud/relay` (port 443). Both devices initiate outbound connections. The existing **Local Wi-Fi** mode still works directly without Docker. For a private TCP broker, explicitly enter `host:8443` on the Mac. WSS never falls back to TCP.
+
+## Stage before routing traffic
+
+The public endpoint will need the updated server, the new Compose settings and a separate, deliberate Cloudflare route change. The following tests use loopback only. They require no production key, public DNS change or real messages.
+
+- From the full repository, run `./scripts/relay test`, then `RELAY_TEST_KEEPALIVE=1 ./scripts/android test`. The second command uses the companion's Java code on the JVM. A local HTTPS reverse proxy stands in for Cloudflare and forwards to a private HTTP origin. Only the test processes trust the test certificate. The tests also check rejection before trusting that certificate.
+- With Docker available, run `RELAY_TEST_KEEPALIVE=1 ./scripts/server-test` for a disposable Compose project with random loopback ports and a temporary key. The tests cover direct Wi-Fi, the raw broker and WSS through the staged edge. Do not reuse a production key. The image workflow separately checks HTTP 101, the greeting and authenticated synthetic traffic against the built container.
+- For a separate staging stack on the same host, use a different project name and loopback host ports. For example, use `RELAY_WS_PORT=18080`, `RELAY_TCP_PORT=18443` and `RELAY_BIND=127.0.0.1` with a new key. Keep the staging project off the production tunnel. Confirm the log entries for both listeners before a rollout.
 
 ## Pull the GitHub image
 
@@ -35,15 +43,38 @@ GitHub [defaults new container packages to private](https://docs.github.com/en/p
 
    **Upgrading from a file** — Set `RELAY_KEY` to the 64 characters from your existing `relay.key`, remove `RELAY_KEY_FILE` from your settings, and deploy the new Compose file and updated image together. The server still accepts the old mounted secret when the variable is absent for compatibility with older Compose deployments. An explicitly empty or malformed value fails.
 
-2. Wait for the health check. The default binding is loopback only. To let both devices connect, set `RELAY_BIND` to a reachable IPv4 address assigned to the Docker host, such as its private VPN address, and run `docker compose up -d` again.
+2. Confirm the container is healthy and the logs list the WebSocket origin on 8080 and raw TCP on 8443. Both host mappings default to loopback. Leave them private for Tunnel. `RELAY_BIND` and `RELAY_TCP_PORT` affect only the raw TCP mapping. If replacing an older configuration, check for a leftover `RELAY_BIND=0.0.0.0` before starting.
 
-3. Permit **TCP 8443** only where needed at the host and upstream firewall. For a VPS, restrict access to trusted networks when possible. The service uses a binary TCP protocol. An HTTP proxy or HTTPS URL will not work. The host needs no web server or public certificate. For hosts behind carrier NAT use a reachable VPS or a private VPN. A public endpoint exposes traffic metadata and can be disrupted by connection floods. This is an unaudited personal prototype.
+3. For the remote route, use the [hostname instructions below](#route-only-messagesthecolonycloud). No inbound router port or public Docker port is necessary with an existing Cloudflare Tunnel. For a separate private TCP setup, bind only to the intended private interface and use its reachable host and TCP port.
 
-4. Transfer the value of `RELAY_KEY` to your Mac privately, for example using your password manager. In Relay choose **Server · 5G**, enter your hostname or IPv4 address with port (for example `relay.example.com:8443`) and the 64 hexadecimal characters. Choose **Create pairing code**. Keep the QR private. It expires in five minutes. Neither the server key nor the pairing is saved in Relay settings.
+4. Transfer `RELAY_KEY` privately to your Mac. Select **Server · 5G**, verify the endpoint, enter the 64 hexadecimal characters and choose **Create pairing code**. The QR carries the endpoint and the phone's scoped credential. It expires in five minutes. Keep it private and rescan after changing transports.
 
 5. On the Galaxy turn off Wi-Fi to test mobile data. Scan the QR with Relay Companion and tap **Send a test to the Mac**. Confirm the new count and timestamp in the Mac sidebar. No SMS is sent. For a second test choose **Allow Mac messaging**, leave direct SMS off and use **⌘N → Google Messages draft**. Discard the draft on the phone. Enable notification sharing only if you want alerts and reply actions.
 
 6. Leave Relay running on the Mac. The session lasts up to eight hours. If mobile data changes, the phone will try to reconnect while Mac messaging is enabled. Repeat the connection test after a network change. A failed preview can be lost. Check your phone before repeating a request whose result is unknown.
+
+## Route only messages.thecolony.cloud
+
+These are rollout instructions for the existing hostname. Staging does not apply them. Save the current route for rollback. Keep the current DNS, router ports, unrelated hostnames and catch-all rules unchanged.
+
+1. In the existing [Cloudflare Tunnel published application](https://developers.cloudflare.com/tunnel/reference/origin-parameters/), scope the route to **`messages.thecolony.cloud`** and the exact path **`^/relay$`**. Point its service at the private **HTTP** listener. When `cloudflared` runs on the Docker host use `http://127.0.0.1:8080` (or the selected host port). If `cloudflared` runs in another container on a shared private Docker network, use `http://relay:8080` with the correct service name or network alias. Container loopback refers to that container alone.
+2. Preserve the request path and [WebSocket upgrade](https://developers.cloudflare.com/network/websockets/). Keep HTTP/1.1 to the origin. Avoid login redirects or interactive challenges on this native endpoint. The broker checks authentication after the upgrade. Port 8443 speaks the existing server-first binary protocol and cannot handle an HTTP upgrade.
+3. For locally managed tunnels, the matching entry below belongs inside the existing `ingress` list, ahead of broader rules. Replace the old Relay mapping for that hostname. Retain all unrelated routes and the existing final fallback. For dashboard-managed tunnels use the equivalent hostname, path, service type and URL fields instead of replacing the entire configuration.
+
+   ```yaml
+   - hostname: messages.thecolony.cloud
+     path: ^/relay$
+     service: http://127.0.0.1:8080
+   ```
+
+4. The built-in listener serves HTTP on a private hop. Use a verified HTTPS origin proxy if that hop must cross an untrusted network. Set the origin service to its HTTPS address, configure `originServerName` to match its certificate and use `caPool` for a private CA. Keep `noTLSVerify` false. Both clients verify the public WSS certificate and hostname. The Mac's QR-pinned TLS session remains inside the WebSocket.
+5. After a separately approved rollout, watch the logs while generating a QR and running **Send a test to the Mac**. Expect `transport=websocket`, authenticated Mac and phone events, a matched tunnel and the Mac test receipt. An HTTP 101 alone confirms only the upgrade. If rollout fails, restore the saved route for this hostname and keep local Wi-Fi available.
+
+## Wire protocol and recovery
+
+- The in-process HTTP handler accepts WebSocket upgrades only at `/relay` without a query. It never dials another server. The first binary payload is the broker's fresh 32-byte challenge. The client responds with the existing 65-byte role, room ID and HMAC proof. The Mac verifies a 32-byte acknowledgement. Both parties receive the one-byte match signal before the phone initiates QR-pinned TLS 1.3 with the Mac. The pre-authentication challenge provides no access to message traffic.
+- Binary messages form a continuous stream. The existing fixed fields, length prefixes, control opcodes and TLS records can cross WebSocket boundaries. Text messages are rejected. Each WebSocket message is limited to 64 KiB, read-ahead and forwarding use 16 KiB buffers, and the broker shares its admission limit across transports.
+- The origin pings every 20 seconds with an 8-second pong timeout. The inner control channel also exchanges heartbeats. After disconnection, the waiting Mac registration and the active phone messaging channel use exponential backoff capped at 30 seconds. Initial connection failures are reported to the user. New channels get new IDs. A lost acknowledgement leaves the outcome unknown. Check the Galaxy before manually retrying. No in-flight messages are replayed.
 
 ## Publishing and updates
 
@@ -68,12 +99,12 @@ On the Docker host, follow the container logs while clicking **Create pairing co
 docker compose logs --follow --since 2m relay
 ```
 
-The updated server writes timestamped events to standard error. Look for `msg=listening port=8443` at startup. Use the `id` field to follow a socket until the container restarts. An external connection logs immediately. Loopback health checks stay quiet.
+The updated server writes timestamped events to standard error. Look for `msg=listening port=8080 protocol=websocket path=/relay` and `msg=listening port=8443 protocol=tcp` at startup. Use the `id` field to follow a socket until the container restarts. An external connection logs immediately. Loopback health checks stay quiet.
 
 | Log event | Meaning |
 | --- | --- |
-| No new `connected` event | Verify the running image includes logging. Check the DNS record, TCP forwarding, firewall and `RELAY_BIND`. The default loopback binding is only reachable locally. |
-| `connected` | The broker accepted a TCP socket. Any client can generate this event. |
+| No new `connected` event | For WSS, check the exact hostname, path, WebSocket upgrade and private origin. For direct TCP, check the binding and forwarding. |
+| `connected` | Relay accepted a raw socket or completed a WebSocket upgrade. Check the transport field. |
 | `handshake_failed` | The handshake timed out, closed early or used a different protocol. Check the stage and reason. |
 | `auth_failed` with `role=mac` | The server received a Mac authentication attempt. Compare the Mac key with the running container's `RELAY_KEY` privately. |
 | `authenticated` followed by `waiting_for_phone` | The Mac authenticated. A new waiting socket every 45 seconds is normal. |
@@ -81,7 +112,7 @@ The updated server writes timestamped events to standard error. Look for `msg=li
 | `match_failed` with `no_waiting_mac` | The phone authenticated but no Mac was available for that session. |
 | `tunnel_open` and `tunnel_closed` | The broker matched two sockets. Many operations use short connections. These events do not confirm message delivery. |
 
-Relay sends the first 32 bytes immediately after TCP connects. A proxy waiting for an HTTPS request can leave both sides waiting. [Cloudflare's standard proxy treats port 8443 as HTTPS](https://developers.cloudflare.com/fundamentals/reference/network-ports/). For Relay, use a private VPN address, a direct DNS-only hostname with appropriate firewall rules, or a proxy configured for raw TCP. A public DNS-only record reveals the origin address.
+If you see an upgrade error, confirm the origin supports HTTP 101 and the proxy preserves `/relay`. A normal browser navigation does not perform a WebSocket upgrade. If TCP connects but the greeting times out, confirm that you selected the correct transport and port.
 
 Connection logs record timing, socket numbers, roles and fixed status codes. They omit IP addresses, key material, room identifiers, phone numbers and message content. Limit access to the logs since they show activity times.
 
@@ -90,4 +121,4 @@ Connection logs record timing, socket numbers, roles and fixed status codes. The
 - Run `docker compose logs --tail 20 relay` to check startup errors. Check the host's port and firewall if pairing times out. Use automatic time on both devices. If the service restarts, verify that `RELAY_KEY` contains exactly 64 hexadecimal characters.
 - Stop with `docker compose down`. To rotate the secret, replace `RELAY_KEY` with a new value from `openssl rand -hex 32`, run `docker compose up -d` and pair using the new key. Remove old copies. Keep the key out of source control, Docker build contexts and support requests.
 - The server authenticates each connection with a fresh random challenge and HMAC-SHA256. The Mac gets a random room and derives a phone credential scoped to that room. Only the Mac can register a waiting socket. The QR also pins an ephemeral TLS 1.3 certificate and contains a one-time invitation. Pairing credentials, previews, reply actions and messages travel inside that encrypted connection. The server sees addresses, a random room identifier, timing and traffic sizes. It has no message database, offline queue or destination dialing feature.
-- The server is a non-root, read-only container with 128 connection slots. The test command in the full repository, `./scripts/server-test`, uses a disposable key and a random loopback port on a local Docker engine. It requires Compose with support for `!override`, plus the Android and Go build prerequisites. It sends synthetic data only.
+- The server is a non-root, read-only container with 128 connection slots. The test command in the full repository, `./scripts/server-test`, uses a disposable key and random loopback ports on a local Docker engine. It requires Compose with support for `!override`, plus the Android and Go build prerequisites. It sends synthetic data only.

@@ -182,8 +182,12 @@ public final class PhoneSession {
             fail("Couldn’t resolve the server name. Check the hostname and DNS settings.")
         case "server_unreachable", "server_error":
             fail("Couldn’t connect to the server. Check the TCP port, Docker binding and firewall.")
+        case "server_certificate":
+            fail("Couldn’t verify the WebSocket server certificate. Check the hostname and certificate chain.")
+        case "server_upgrade":
+            fail("WebSocket upgrade failed. Check that /relay routes to Relay’s HTTP listener and supports HTTP 101.")
         case "server_greeting":
-            fail("TCP connected, but the Relay greeting never arrived. Check that your proxy forwards raw TCP and that the port reaches Relay.")
+            fail("Connected, but the Relay greeting never arrived. Check the WebSocket route or raw TCP port.")
         case "server_auth":
             fail("The server didn’t confirm authentication. Check RELAY_KEY and look for auth_failed in the container logs.")
         case "online" where state == .paired:

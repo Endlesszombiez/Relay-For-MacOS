@@ -16,6 +16,7 @@ struct Outgoing: Encodable {
 }
 
 public struct ServerSettings: Encodable, Sendable {
+    public static let defaultEndpoint = "wss://messages.thecolony.cloud/relay"
     let address, secret: String
 
     public init(address: String, secret: String) {
@@ -24,9 +25,15 @@ public struct ServerSettings: Encodable, Sendable {
     }
 
     public var valid: Bool {
-        address.wholeMatch(of: /[a-zA-Z0-9][a-zA-Z0-9.-]{0,150}:[1-9][0-9]{0,4}/) != nil &&
-        UInt16(address.split(separator: ":").last ?? "") != nil &&
-        secret.wholeMatch(of: /[a-fA-F0-9]{64}/) != nil
+        guard secret.wholeMatch(of: /[a-fA-F0-9]{64}/) != nil else { return false }
+        var endpoint = address
+        if endpoint.hasPrefix("wss://") {
+            guard endpoint.hasSuffix("/relay") else { return false }
+            endpoint = String(endpoint.dropFirst(6).dropLast(6))
+            if !endpoint.contains(":") { endpoint += ":443" }
+        }
+        return endpoint.wholeMatch(of: /[a-zA-Z0-9][a-zA-Z0-9.-]{0,150}:[1-9][0-9]{0,4}/) != nil &&
+            UInt16(endpoint.split(separator: ":").last ?? "") != nil
     }
 }
 
