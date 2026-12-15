@@ -4,7 +4,7 @@ Relay for Mac 0.5.0 and Relay Companion 0.4 support **Server · 5G** over `wss:/
 
 ## Stage before routing traffic
 
-The public endpoint will need the updated server, the new Compose settings and a separate, deliberate Cloudflare route change. The following tests use loopback only. They require no production key, public DNS change or real messages.
+Leave `COMPOSE_PROFILES` and `RELAY_TUNNEL_TOKEN` unset while staging locally. The default stack runs only Relay. Connecting a dedicated Tunnel and moving the public hostname are separate steps. The following tests use loopback only. They require no production key, public DNS change or real messages.
 
 - From the full repository, run `./scripts/relay test`, then `RELAY_TEST_KEEPALIVE=1 ./scripts/android test`. The second command uses the companion's Java code on the JVM. A local HTTPS reverse proxy stands in for Cloudflare and forwards to a private HTTP origin. Only the test processes trust the test certificate. The tests also check rejection before trusting that certificate.
 - With Docker available, run `RELAY_TEST_KEEPALIVE=1 ./scripts/server-test` for a disposable Compose project with random loopback ports and a temporary key. The tests cover direct Wi-Fi, the raw broker and WSS through the staged edge. Do not reuse a production key. The image workflow separately checks HTTP 101, the greeting and authenticated synthetic traffic against the built container.
@@ -45,7 +45,7 @@ GitHub [defaults new container packages to private](https://docs.github.com/en/p
 
 2. For an existing deployment, update the image and Compose file together. Set `RELAY_WS_PORT=8180` in the stack environment or remove the override to use the default. Recreate the container so Docker applies the port mapping. Confirm the container is healthy and the logs list the WebSocket origin on 8180 and raw TCP on 8443. Both host mappings default to loopback. Leave them private for Tunnel. `RELAY_BIND` and `RELAY_TCP_PORT` affect only the raw TCP mapping. If replacing an older configuration, check for a leftover `RELAY_BIND=0.0.0.0` before starting.
 
-3. For the remote route, use the [hostname instructions below](#route-only-messagesthecolonycloud). No inbound router port or public Docker port is necessary with an existing Cloudflare Tunnel. For a separate private TCP setup, bind only to the intended private interface and use its reachable host and TCP port.
+3. For a connector in this stack, follow [Dedicated Cloudflare Tunnel](#dedicated-cloudflare-tunnel), then [route the hostname](#route-only-messagesthecolonycloud). No inbound router port or public Docker port is necessary with an existing Cloudflare Tunnel. For a separate private TCP setup, bind only to the intended private interface and use its reachable host and TCP port.
 
 4. Transfer `RELAY_KEY` privately to your Mac. Select **Server · 5G**, verify the endpoint, enter the 64 hexadecimal characters and choose **Create pairing code**. The QR carries the endpoint and the phone's scoped credential. It expires in five minutes. Keep it private and rescan after changing transports.
 
@@ -53,22 +53,51 @@ GitHub [defaults new container packages to private](https://docs.github.com/en/p
 
 6. Leave Relay running on the Mac. The session lasts up to eight hours. If mobile data changes, the phone will try to reconnect while Mac messaging is enabled. Repeat the connection test after a network change. A failed preview can be lost. Check your phone before repeating a request whose result is unknown.
 
-## Route only messages.thecolony.cloud
+## Dedicated Cloudflare Tunnel
 
-These are rollout instructions for the existing hostname. Staging does not apply them. Save the current route for rollback. Keep the current DNS, router ports, unrelated hostnames and catch-all rules unchanged.
+The optional `cloudflared` service runs alongside Relay on the project's default Docker network. It waits for Relay to become healthy and publishes no host ports. Its health check queries its own loopback readiness endpoint. A healthy connector confirms connectivity to Cloudflare. Test the public route separately.
 
-1. In the existing [Cloudflare Tunnel published application](https://developers.cloudflare.com/tunnel/reference/origin-parameters/), scope the route to **`messages.thecolony.cloud`** and the exact path **`^/relay$`**. Point its service at the private **HTTP** listener. When `cloudflared` runs on the Docker host use `http://127.0.0.1:8180` (or the selected host port). If `cloudflared` runs in another container on a shared private Docker network, use `http://relay:8180` with the correct service name or network alias. Container loopback refers to that container alone.
-2. Preserve the request path and [WebSocket upgrade](https://developers.cloudflare.com/network/websockets/). Keep HTTP/1.1 to the origin. Avoid login redirects or interactive challenges on this native endpoint. The broker checks authentication after the upgrade. Port 8443 speaks the existing server-first binary protocol and cannot handle an HTTP upgrade.
-3. For locally managed tunnels, the matching entry below belongs inside the existing `ingress` list, ahead of broader rules. Replace the old Relay mapping for that hostname. Retain all unrelated routes and the existing final fallback. For dashboard-managed tunnels use the equivalent hostname, path, service type and URL fields instead of replacing the entire configuration.
+1. In Cloudflare **Networking → Tunnels**, create a new remotely managed tunnel for Relay. Leave the public hostname unassigned during staging. Copy the [Tunnel token](https://developers.cloudflare.com/tunnel/reference/tunnel-tokens/) privately. Reusing the token from a shared tunnel would add a replica that could receive traffic for other services.
+2. In Portainer, use the updated [compose.yaml](../compose.yaml) in the Relay stack. Keep your existing `RELAY_KEY`. Add the following two stack environment variables, replacing the placeholder with the token value alone. With Docker Compose, set them in the private `.env` file instead.
 
-   ```yaml
-   - hostname: messages.thecolony.cloud
-     path: ^/relay$
-     service: http://127.0.0.1:8180
+   ```dotenv
+   COMPOSE_PROFILES=cloudflared
+   RELAY_TUNNEL_TOKEN=<dedicated Relay tunnel token>
    ```
 
-4. The built-in listener serves HTTP on a private hop. Use a verified HTTPS origin proxy if that hop must cross an untrusted network. Set the origin service to its HTTPS address, configure `originServerName` to match its certificate and use `caPool` for a private CA. Keep `noTLSVerify` false. Both clients verify the public WSS certificate and hostname. The Mac's QR-pinned TLS session remains inside the WebSocket.
-5. After a separately approved rollout, watch the logs while generating a QR and running **Send a test to the Mac**. Expect `transport=websocket`, authenticated Mac and phone events, a matched tunnel and the Mac test receipt. An HTTP 101 alone confirms only the upgrade. If rollout fails, restore the saved route for this hostname and keep local Wi-Fi available.
+   Compose passes the token to the connector as `TUNNEL_TOKEN` and the pairing key to Relay as `RELAY_KEY`. Keep both out of source control, screenshots and logs. Docker inspection and expanded Compose output can reveal them.
+
+3. Update the stack in Portainer or run the commands below. Confirm that **both** services appear and become healthy. If your Portainer installation ignores [Compose profiles](https://docs.docker.com/compose/how-tos/profiles/), remove just the `profiles: [cloudflared]` line in its stack editor with the token already set. This makes the connector start unconditionally in that stack.
+
+   ```sh
+   docker compose config --quiet
+   docker compose config --services
+   docker compose pull
+   docker compose up -d
+   docker compose ps
+   docker compose logs --tail 30 cloudflared
+   ```
+
+4. To disable the bundled connector, remove its container with `docker compose --profile cloudflared rm -sf cloudflared` before clearing the two variables. In Portainer remove the connector service from the deployed stack and remove its orphaned container. Keep the Relay key unchanged.
+
+## Route only messages.thecolony.cloud
+
+Save the existing route and DNS target for rollback. A dedicated tunnel has a different tunnel ID. Starting its connector does **not** transfer a hostname from another tunnel. Moving the existing hostname and its proxied DNS target is a separate production change. Leave unrelated hostnames, the shared connector, catch-all rules and router ports untouched.
+
+1. At cutover, move only `messages.thecolony.cloud` to the dedicated tunnel. Replace the old mapping for that hostname and ensure its proxied DNS record targets the new tunnel. Avoid duplicate records. For the [published application](https://developers.cloudflare.com/tunnel/reference/origin-parameters/), use these settings.
+
+   | Field | Value |
+   | --- | --- |
+   | Hostname | `messages.thecolony.cloud` |
+   | Path | `^/relay$` |
+   | Service type | HTTP |
+   | Service URL | `relay:8180` |
+   | Mac endpoint | `wss://messages.thecolony.cloud/relay` |
+
+2. The private origin is **`http://relay:8180`**. Docker resolves the service name inside the stack. A host port override such as `RELAY_WS_PORT=18180` leaves that internal address unchanged. Inside the connector, `127.0.0.1` points to the connector itself. Port 8443 expects the raw Relay protocol. An HTTP or TLS request there can produce `transport=tcp reason=unexpected_protocol` before authentication.
+3. Preserve the request path and [WebSocket upgrade](https://developers.cloudflare.com/network/websockets/). Keep HTTP/1.1 to the origin. Avoid login redirects or interactive challenges on this endpoint. The public WSS certificate and hostname checks and the inner QR-pinned TLS session remain enabled.
+4. If using an external connector instead, leave the profile disabled. A connector running directly on the Docker host can use `http://127.0.0.1:8180` or the selected host port. For an untrusted network hop, use a verified HTTPS proxy with a matching `originServerName`, a `caPool` for a private CA if needed and `noTLSVerify` set to false.
+5. Watch the Relay logs while generating a QR and running **Send a test to the Mac**. Expect `transport=websocket`, authenticated Mac and phone events, a matched tunnel and the Mac test receipt. HTTP 101 alone confirms only the upgrade. If rollout fails, restore the saved hostname route and DNS target.
 
 ## Wire protocol and recovery
 
@@ -80,7 +109,7 @@ These are rollout instructions for the existing hostname. Staging does not apply
 
 The workflow runs server tests and starts the container with a temporary key for its health check. Pull requests only verify the build. Changes to the server, Compose files or workflow on `main` publish `latest`. Pushing a tag such as `v0.4.0` publishes that exact tag and leaves `latest` unchanged. Published builds also have a `sha-<full-commit-id>` tag. To rebuild manually, select **Actions → Relay server image → Run workflow** on `main`. The publish job uses GitHub's built-in token with package write permission. No personal access token or server key belongs in the workflow.
 
-To update the server, keep the same `RELAY_KEY` and `RELAY_BIND`. Run `docker compose pull && docker compose up -d`. To select a specific build, set `RELAY_TAG` to an existing version or commit tag in the shell or Compose environment file first. Replacing the running container interrupts active connections.
+The connector image is pinned by version and digest in `compose.yaml`. Update both together when upgrading cloudflared. To update the server, keep the same `RELAY_KEY` and `RELAY_BIND`. Run `docker compose pull && docker compose up -d`. To select a specific build, set `RELAY_TAG` to an existing version or commit tag in the shell or Compose environment file first. Replacing the running container interrupts active connections.
 
 ### Build from source
 

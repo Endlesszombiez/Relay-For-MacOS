@@ -7,7 +7,9 @@ work="$(mktemp -d "$PWD/.build/docker-test.XXXXXX")"
 RELAY_KEY="$(openssl rand -hex 32)"
 export RELAY_KEY RELAY_BIND=127.0.0.1
 export COMPOSE_PROJECT_NAME="relaytest$$"
-compose=(docker compose -f compose.yaml -f compose.build.yaml -f "$work/test.yaml")
+# Never start a connector or load a deployment's .env during local tests.
+export COMPOSE_PROFILES="" RELAY_TUNNEL_TOKEN=""
+compose=(docker compose --env-file /dev/null -f compose.yaml -f compose.build.yaml -f "$work/test.yaml")
 cleanup() {
     "${compose[@]}" down --rmi all ||
         echo "Docker cleanup failed for $COMPOSE_PROJECT_NAME" >&2
@@ -21,7 +23,7 @@ services:
     restart: "no"
     ports: !override ["127.0.0.1::8443", "127.0.0.1::8180"]
 YAML
-"${compose[@]}" up --build --wait --wait-timeout 60
+"${compose[@]}" up --build --wait --wait-timeout 60 relay
 RELAY_DOCKER_TEST="$("${compose[@]}" port relay 8443)"
 [[ "$RELAY_DOCKER_TEST" == 127.0.0.1:* ]] || exit 1
 RELAY_TEST_ORIGIN="http://$("${compose[@]}" port relay 8180)"

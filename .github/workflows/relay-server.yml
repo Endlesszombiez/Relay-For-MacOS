@@ -49,10 +49,20 @@ jobs:
           echo "::add-mask::$RELAY_KEY"
           export RELAY_KEY
           docker compose config --quiet
+          test "$(docker compose config --services)" = relay
+          RELAY_TUNNEL_TOKEN=ci-placeholder docker compose --profile cloudflared config --format json |
+            jq -e '
+              .services as $s |
+              ($s.cloudflared.environment == {"TUNNEL_TOKEN": "ci-placeholder"}) and
+              ($s.relay.environment == {"RELAY_KEY": env.RELAY_KEY}) and
+              ($s.cloudflared.depends_on.relay.condition == "service_healthy") and
+              ($s.cloudflared.networks | has("default")) and
+              ($s.relay.networks | has("default")) and
+              ($s.cloudflared.ports | length == 0)'
           export COMPOSE_FILE=compose.yaml:compose.build.yaml
           docker compose config --quiet
           trap 'docker compose down' EXIT
-          docker compose up --build --wait --wait-timeout 90
+          docker compose up --build --wait --wait-timeout 90 relay
           (cd bridge && RELAY_WS_STAGE=ws://127.0.0.1:8180/relay go test -count=1 -run '^TestUpgradeAndBinaryStream$' ./internal/tunnel)
 
   publish:
