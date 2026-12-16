@@ -1,6 +1,11 @@
 package local.relay.companion;
 
 import android.app.Notification;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.Icon;
+import java.io.ByteArrayOutputStream;
 import android.app.RemoteInput;
 import android.content.Intent;
 import android.os.Bundle;
@@ -77,6 +82,21 @@ public final class Messages extends NotificationListenerService {
         if (Session.enabledAt != 0) Session.enable(false);
     }
 
+    // Never open a URI supplied in a notification or query the address book.
+    private byte[] thumbnail(Icon icon) {
+        if (icon == null || (icon.getType() != Icon.TYPE_BITMAP && icon.getType() != Icon.TYPE_ADAPTIVE_BITMAP)) return null;
+        try {
+            Drawable d = icon.loadDrawable(this);
+            if (d == null) return null;
+            Bitmap b = Bitmap.createBitmap(80, 80, Bitmap.Config.ARGB_8888);
+            d.setBounds(0, 0, 80, 80);
+            d.draw(new Canvas(b));
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            if (b.compress(Bitmap.CompressFormat.JPEG, 82, bytes) && bytes.size() <= 12288) return bytes.toByteArray();
+        } catch (RuntimeException ignored) {}
+        return null;
+    }
+
     @Override public void onNotificationPosted(StatusBarNotification sbn) {
         onNotificationRemoved(sbn);
         if (Session.enabledAt == 0 || !Outbound.GOOGLE.equals(sbn.getPackageName())
@@ -108,6 +128,13 @@ public final class Messages extends NotificationListenerService {
                 int occurrence = occurrences.getOrDefault(token,0);
                 occurrences.put(token,occurrence+1);
                 Link.Preview preview = new Link.Preview(key,title,sender,body,item.getTimestamp(),occurrence);
+                String uri = from.getUri();
+                if (uri != null && uri.startsWith("tel:")) preview.contact = android.net.Uri.parse(uri).getSchemeSpecificPart();
+                else if (from.getKey() != null && !from.getKey().isEmpty()) preview.contact = "key:" + from.getKey();
+                else if (uri != null && !uri.isEmpty()) preview.contact = "uri:" + uri;
+                if (group == null || group.length() == 0) {
+                    preview.photo = thumbnail(from.getIcon() != null ? from.getIcon() : n.getLargeIcon());
+                }
                 if (reply != null) {
                     synchronized (replies) {
                         if (replies.size() >= 100) replies.remove(replies.keySet().iterator().next());

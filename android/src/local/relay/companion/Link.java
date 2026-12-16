@@ -10,17 +10,38 @@ import javax.net.ssl.*;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
-/** A short-lived connection to the exact certificate scanned on the Mac. */
+/** TLS pinned to the scanned certificate or, for renewable pairings, its public key. */
 final class Link {
     private final InetSocketAddress address;
     private final SSLSocketFactory sockets;
     private final byte[] key;
     private final byte[] room, access;
     private final boolean webSocket;
+    private String identity;
 
     static Link pair(String qr) throws Exception {
+        return parse(qr,false);
+    }
+
+    static Link restore(String record) throws Exception {
+        return parse(record,true);
+    }
+
+    boolean remembered() { return identity != null; }
+
+    String record() {
+        if (identity == null) return null;
+        StringBuilder out = new StringBuilder(identity);
+        for (byte b : key) out.append(String.format(java.util.Locale.ROOT, "%02x", b & 255));
+        return out.toString();
+    }
+
+    private static Link parse(String qr, boolean restore) throws Exception {
+        boolean remember = qr.startsWith("relay3|") || qr.startsWith("relay4|");
+        if (restore && !remember) throw new IOException();
+        String prefix = remember ? qr.substring(0, qr.lastIndexOf('|') + 1) : null;
         String[] fields = qr.split("\\|", -1);
-        if (fields.length == 6 && fields[0].equals("relay2")) {
+        if (fields.length == 6 && (fields[0].equals("relay2") || fields[0].equals("relay4"))) {
             boolean wss = fields[1].startsWith("wss://");
             String destination = fields[1];
             if (wss) {
@@ -33,9 +54,9 @@ final class Link {
             int port = Integer.parseInt(server[1]);
             if (port > 65535) throw new IOException();
             return connect(InetSocketAddress.createUnresolved(server[0], port),
-                    hex(fields[4]), hex(fields[5]), hex(fields[2]), hex(fields[3]), wss);
+                    hex(fields[4]), hex(fields[5]), hex(fields[2]), hex(fields[3]), wss, prefix, restore);
         }
-        if (fields.length != 4 || !fields[0].equals("relay1")) throw new IOException();
+        if (fields.length != 4 || !(fields[0].equals("relay1") || fields[0].equals("relay3"))) throw new IOException();
         String[] target = fields[1].split(":", -1);
         if (target.length != 2 || !target[0].matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")
                 || !target[1].matches("[1-9][0-9]{0,4}")) throw new IOException();
@@ -48,15 +69,15 @@ final class Link {
         }
         InetAddress ip = InetAddress.getByAddress(ipv4);
         if (!ip.isSiteLocalAddress()) throw new IOException();
-        return connect(new InetSocketAddress(ip, Integer.parseInt(target[1])), hex(fields[2]), hex(fields[3]));
+        return connect(new InetSocketAddress(ip, Integer.parseInt(target[1])), hex(fields[2]), hex(fields[3]), null, null, false, prefix, restore);
     }
 
     static Link connect(InetSocketAddress target, byte[] pin, byte[] invitation) throws Exception {
-        return connect(target, pin, invitation, null, null, false);
+        return connect(target, pin, invitation, null, null, false, null, false);
     }
 
     private static Link connect(InetSocketAddress target, byte[] pin, byte[] invitation,
-                                byte[] room, byte[] access, boolean webSocket) throws Exception {
+                                byte[] room, byte[] access, boolean webSocket, String prefix, boolean restore) throws Exception {
         SSLContext context = SSLContext.getInstance("TLSv1.3");
         context.init(null, new TrustManager[]{new X509TrustManager() {
             public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
@@ -67,11 +88,17 @@ final class Link {
                 if (chain == null || chain.length != 1) throw new CertificateException();
                 chain[0].checkValidity();
                 try {
-                    if (!MessageDigest.isEqual(pin, hash(chain[0].getEncoded()))) throw new CertificateException();
+                    if (!MessageDigest.isEqual(pin, hash(prefix == null ? chain[0].getEncoded() : chain[0].getPublicKey().getEncoded()))) throw new CertificateException();
                 } catch (GeneralSecurityException e) { throw new CertificateException(); }
             }
         }}, null);
         Link link = new Link(target, context.getSocketFactory(), room, access, webSocket);
+        link.identity = prefix;
+        if (restore) {
+            System.arraycopy(invitation, 0, link.key, 0, 32);
+            Arrays.fill(invitation, (byte)0);
+            return link;
+        }
         try (SSLSocket socket = link.socket()) {
             DataOutputStream out = new DataOutputStream(socket.getOutputStream());
             out.writeByte('P');
@@ -121,6 +148,21 @@ final class Link {
         } catch (Exception e) { raw.close(); throw e; }
     }
 
+    private void authenticate(char op, DataOutputStream out, DataInputStream in) throws Exception {
+        out.writeByte(op);
+        if (identity == null) {
+            out.write(key);
+            return;
+        }
+        out.flush();
+        byte[] challenge = new byte[32];
+        in.readFully(challenge);
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(key, "HmacSHA256"));
+        mac.update((byte)op);
+        out.write(mac.doFinal(challenge));
+    }
+
     interface Handler {
         int perform(char route, long expires, String target, String text);
     }
@@ -130,8 +172,7 @@ final class Link {
             socket.setSoTimeout(25000);
             DataOutputStream out = new DataOutputStream(socket.getOutputStream());
             DataInputStream in = new DataInputStream(socket.getInputStream());
-            out.writeByte('C');
-            out.write(key);
+            authenticate('C', out, in);
             out.writeBoolean(sms);
             out.flush();
             while (active.getAsBoolean()) {
@@ -164,16 +205,35 @@ final class Link {
 
     void sendTest() throws Exception { transmit('T', null); }
 
-    void send(Preview preview) throws Exception { transmit(preview.token == null ? 'M' : 'R', preview); }
+    boolean send(Preview preview) throws Exception { return transmit('B', preview); }
 
-    private void transmit(char command, Preview preview) throws Exception {
+    private boolean transmit(char command, Preview preview) throws Exception {
         try (SSLSocket socket = socket()) {
             DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
-            out.writeByte(command);
-            out.write(key);
-            if (preview != null) preview.write(out);
+            authenticate(command, out, new DataInputStream(socket.getInputStream()));
+            if (preview != null) {
+                // Only opaque identifiers and time cross the authenticated channel until
+                // the Mac approves this sender. Never downgrade if the check fails.
+                out.write(hash(preview.conversation.getBytes(StandardCharsets.UTF_8)));
+                out.write(Preview.digest(preview.sender));
+                out.write(preview.contact == null ? new byte[32] : Preview.digest(preview.contact));
+                out.writeLong(preview.time);
+                out.flush();
+                int decision = socket.getInputStream().read();
+                if (decision == 0) return false;
+                if (decision != 1) throw new IOException();
+                out.writeByte(preview.token == null ? 'M' : 'R');
+                preview.write(out);
+                if (identity != null) {
+                    int size = preview.photo == null ? 0 : preview.photo.length;
+                    if (size > 12288) throw new IOException();
+                    out.writeShort(size);
+                    if (size > 0) out.write(preview.photo);
+                }
+            }
             out.flush();
             if (socket.getInputStream().read() != 1) throw new IOException();
+            return true;
         }
     }
 
@@ -192,7 +252,16 @@ final class Link {
         final String conversation, title, sender, body;
         final long time;
         final int occurrence;
-        String token;
+        String token, contact;
+
+        static byte[] digest(String value) throws GeneralSecurityException {
+            String canonical = java.text.Normalizer.normalize(value.trim(), java.text.Normalizer.Form.NFC)
+                    .toLowerCase(java.util.Locale.ROOT);
+            String digits = canonical.replaceAll("[ ().\\-\\u00a0\\u202f]", "");
+            if (digits.matches("[+]?[0-9]{7,15}")) canonical = digits;
+            return hash(canonical.getBytes(StandardCharsets.UTF_8));
+        }
+        byte[] photo;
 
         Preview(String conversation, String title, String sender, String body, long time, int occurrence) {
             this.conversation = conversation;

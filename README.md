@@ -2,7 +2,9 @@
 
 Relay is a native SwiftUI Mac inbox with an Android companion. Pair on local Wi-Fi or use a [self-hosted Docker server over 5G](docs/server.md). Use **⌘N** to compose by number or choose a Mac contact. Review Google Messages drafts on your phone, opt in to direct SMS where available, or reply through supported live Google Messages alerts. [Set up your Galaxy](docs/galaxy.md) for the first test.
 
-Search the current session or open a password-encrypted copy you saved. Historical Google Messages conversations and attachments do not transfer. Google Messages determines whether a draft can use RCS.
+Relay can stay in the menu bar when you close the Mac window. Use the bell menu to try a local notification, adjust sounds or hide previews. Reply from a notification or type directly in a conversation while the Google Messages action is active. [Update the Mac first, then the companion](docs/galaxy.md#update-an-existing-connection) for automatic reconnection across restarts. Google Messages chooses RCS or SMS/MMS.
+
+Right-click a conversation to [mute, delete or block a sender](docs/galaxy.md#manage-conversations). Manage blocked contacts from the bell menu. Search the current session or open a password-encrypted copy you saved. Historical Google Messages conversations and attachments do not transfer. Google Messages determines whether a draft can use RCS.
 
 ![Galaxy connection screen](docs/galaxy.png)
 
@@ -28,6 +30,17 @@ From the repository root, on Apple silicon, run the following. Skip setup if Go 
 Setup downloads the checksum-pinned official Go 1.27.5 arm64 archive into ignored local build storage. It leaves the system installation alone. For a build without launching, run `./scripts/relay build`. To reopen the built demo offline, run `open .build/Relay.app`. Launch the bundle so Swift can find its nested helper. Quit the previous instance before rebuilding. The optional build variables `RELAY_DISPLAY_NAME` and `RELAY_BUNDLE_ID` default to `Relay` and `local.relay.mac.demo`.
 
 The deployment target is macOS 14 for SwiftUI Observation. Development was on Apple silicon with macOS 27.2, Xcode 27.2, SDK 27.2, Swift 6.4.2 and Go 1.27.5. Earlier systems and Intel Macs have not been tested. Code signing was available, but no personal identity is selected.
+
+## Relay icons
+
+The Mac bundle includes `assets/Relay.icns` for Finder, the Dock and system notifications. The Android launcher and notification use the matching vector under `android/res`. To regenerate the Mac icon and the static ICO, PNG and Apple touch icons from `assets/relay.svg`, run
+
+```sh
+swift scripts/icons.swift
+iconutil -c icns .build/Relay.iconset -o assets/Relay.icns
+```
+
+The Docker relay has no web page. The favicon assets are available for a future web page and are never injected into Google Messages.
 
 ## Try the failure cases in the sample inbox
 
@@ -58,6 +71,6 @@ For an offline smoke test on the development Mac, quit Relay and launch the buil
 
 ## Scope and next decision
 
-[The plan](RELAY_PLAN.md) covers one Mac, one Galaxy S24 FE and one account. The [feasibility review](docs/feasibility.md) explains why direct Google account pairing is blocked and what the first owner-approved trial would measure. The owner confirmed receipt of a real preview. Physical SMS, reply, draft and cellular trials are still pending. There is no automatic outbox or background history import. No release license or publication decision has been made.
+[The plan](RELAY_PLAN.md) covers one Mac, one Galaxy S24 FE and one account. The [Phase 2 investigation](docs/phase-2.md) explains the Chrome pairing gap, direct libgm authentication, the Beeper Desktop option and the smallest read-only trial. See also the [initial feasibility review](docs/feasibility.md). The owner confirmed receipt of a real preview. Live replies from the new Mac notification UI and Android Keystore restoration still need a device trial. There is no automatic outbox or background history import. No release license or publication decision has been made.
 
 The [pipe contract](docs/protocol.md) connects Swift in `macos/RelayCore` to the synthetic source in `bridge/internal/demo`. Only the offline probe package imports the pinned Google Messages library. None of the bundled helpers includes it.

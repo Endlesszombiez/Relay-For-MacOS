@@ -108,7 +108,10 @@ struct Bubble: View {
             else if group { Avatar(name: message.sender, size: 30) }
             VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 5) {
                 HStack(spacing: 7) {
-                    if group || message.outgoing { Text(message.sender).fontWeight(.medium) }
+                    if group || message.outgoing {
+                        let legacyReply = message.outgoing && message.sender.lowercased() == "reply submitted"
+                        Text(legacyReply ? "Reply" : message.sender).fontWeight(.medium)
+                    }
                     Text(message.date, style: .time)
                 }
                 .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 4)

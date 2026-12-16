@@ -43,6 +43,7 @@ public final class Outbound extends Service {
     static void disable() {
         Outbound service = current;
         current = null;
+        PairingStore.messaging(false);
         if (service != null) ui.post(service::stopSelf);
     }
 
@@ -55,23 +56,24 @@ public final class Outbound extends Service {
     @Override public int onStartCommand(Intent intent, int flags, int id) {
         if (current != null) return START_NOT_STICKY;
         owner = Session.link;
-        if (owner == null || intent == null) { stopSelf(); return START_NOT_STICKY; }
-        sms = intent.getBooleanExtra("sms", false) &&
+        if (owner == null || (intent == null && !PairingStore.messaging())) { stopSelf(); return START_NOT_STICKY; }
+        sms = intent != null && intent.getBooleanExtra("sms", false) &&
                 checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED;
         NotificationManager notices = getSystemService(NotificationManager.class);
         notices.createNotificationChannel(new NotificationChannel(CHANNEL, "Mac messaging", NotificationManager.IMPORTANCE_DEFAULT));
         startForeground(NOTICE, notice());
         current = this;
+        PairingStore.messaging(true);
         check.run();
         new Thread(this::listen, "Relay commands").start();
-        return START_NOT_STICKY;
+        return owner.remembered() ? START_STICKY : START_NOT_STICKY;
     }
 
     private Notification notice() {
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, Main.class)
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL)
-                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setSmallIcon(R.drawable.relay_mark)
                 .setContentTitle(number != null ? "Review a draft from your Mac" : "Mac messaging is on")
                 .setContentText(number != null ? "Tap to open Relay Companion." :
                         sms ? "Direct SMS enabled. Tap to manage." : "Tap to manage this session.")

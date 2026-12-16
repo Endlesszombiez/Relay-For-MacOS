@@ -90,7 +90,7 @@ public final class Main extends Activity implements SurfaceHolder.Callback {
         review = button(col,"Review draft in Google Messages",v -> Outbound.review(this,true));
         discard = button(col,"Discard pending draft",v -> Outbound.review(this,false));
         text(col,"1   Pair with your Mac",19,true);
-        text(col,"Use trusted Wi-Fi or your own Relay server over mobile data. Scan the code in Relay on your Mac. Camera frames stay on this phone.",15,false);
+        text(col,"Use trusted Wi-Fi or your own Relay server over mobile data. Scan only your Mac. If Remember is on in Relay, this phone stores the pairing using Android Keystore. Camera frames stay on this phone.",15,false);
         pair = button(col,"Scan Mac code", v -> requestScan());
         test = button(col,"Send a test to the Mac", v -> {
             Session.sendTest();
@@ -100,7 +100,7 @@ public final class Main extends Activity implements SurfaceHolder.Callback {
         testResult = text(col,"",15,true);
         testResult.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         text(col,"2   Choose what to share",19,true);
-        text(col,"Android notification access is broad. Relay forwards only new Google Messages text previews while sharing is on. They can include private messages and codes. Your Mac can save them if you choose.",15,false);
+        text(col,"Android notification access is broad. Relay forwards only new Google Messages text previews while sharing is on. They can include contact pictures, private messages and codes. Your Mac can save them if you choose.",15,false);
         access = button(col,"Open notification access", v -> {
             try { startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)); }
             catch (ActivityNotFoundException e) { Session.status = "Find Notification access in Settings."; }
@@ -115,7 +115,7 @@ public final class Main extends Activity implements SurfaceHolder.Callback {
             if (Outbound.enabled()) { Outbound.disable(); sms.setChecked(false); }
             else allowMessaging();
         });
-        text(col,"Disconnect to forget the Mac. Revoke notification access separately in Android Settings. Pair again after an app restart or session expiry.",14,false);
+        text(col,"Disconnect to forget the Mac. Revoke notification access separately in Android Settings. Remembered pairings and preview sharing resume after restart. Direct SMS always requires a fresh opt-in after restart.",14,false);
         disconnect = button(col,"Disconnect", v -> Session.disconnect());
         ScrollView scroll = new ScrollView(this);
         scroll.addView(col);
@@ -208,10 +208,10 @@ public final class Main extends Activity implements SurfaceHolder.Callback {
             Camera.Size size = source.getParameters().getPreviewSize();
             LuminanceSource pixels = new PlanarYUVLuminanceSource(frame,size.width,size.height,0,0,size.width,size.height,false);
             String qr = new QRCodeReader().decode(new BinaryBitmap(new HybridBinarizer(pixels))).getText();
-            if ((qr.startsWith("relay1|") || qr.startsWith("relay2|")) && qr.length()<512) {
+            if ((qr.startsWith("relay1|") || qr.startsWith("relay2|") || qr.startsWith("relay3|") || qr.startsWith("relay4|")) && qr.length()<512) {
                 release();
                 home();
-                if (qr.startsWith("relay1|") && Build.VERSION.SDK_INT >= 37 &&
+                if ((qr.startsWith("relay1|") || qr.startsWith("relay3|")) && Build.VERSION.SDK_INT >= 37 &&
                         checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") != PackageManager.PERMISSION_GRANTED) {
                     localCode = qr;
                     requestPermissions(new String[]{"android.permission.ACCESS_LOCAL_NETWORK"}, 4);
@@ -237,6 +237,13 @@ public final class Main extends Activity implements SurfaceHolder.Callback {
     @Override protected void onResume() {
         super.onResume();
         if (scanning && camera==null) home();
+        if (Session.paired() && PairingStore.messaging() && !Outbound.enabled() &&
+                (Build.VERSION.SDK_INT < 33 || checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED)) {
+            // Resume previously permitted replies and drafts from a visible activity.
+            // A cold start never grants direct SMS.
+            try { startForegroundService(new Intent(this, Outbound.class)); }
+            catch (RuntimeException e) { Session.status = "Tap Allow Mac messaging to reconnect."; }
+        }
         ui.removeCallbacks(refresh);
         refresh.run();
     }

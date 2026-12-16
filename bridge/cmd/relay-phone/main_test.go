@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -47,7 +49,7 @@ func TestJavaCompanion(t *testing.T) {
 	if classes == "" {
 		t.Skip("use scripts/android test for the cross-language test")
 	}
-	for _, mode := range []string{"local", "broker", "wss", "docker"} {
+	for _, mode := range []string{"local", "broker", "wss", "remembered", "docker"} {
 		if mode == "docker" && os.Getenv("RELAY_DOCKER_TEST") == "" {
 			continue
 		}
@@ -56,7 +58,11 @@ func TestJavaCompanion(t *testing.T) {
 }
 
 func checkTransport(t *testing.T, classes, mode string) {
-	ctx, cancel := context.WithTimeout(t.Context(), 65*time.Second)
+	remember := mode == "remembered"
+	if remember {
+		mode = "wss"
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	var listener net.Listener
 	var stageCertificate string
@@ -119,7 +125,18 @@ func checkTransport(t *testing.T, classes, mode string) {
 	reader, writer := io.Pipe()
 	defer reader.Close()
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, listener, json.NewEncoder(writer), bufio.NewScanner(input)); writer.Close() }()
+	var settings *pairing
+	if remember {
+		remote := listener.(*tunnel.Listener)
+		settings = &pairing{Address: strings.Split(remote.Invite(), "|")[0], Secret: strings.Repeat("ab", 32), Room: remote.Room()}
+		if os.Getenv("RELAY_TEST_ORIGIN") != "" {
+			settings.Secret = os.Getenv("RELAY_TEST_SECRET")
+		}
+	}
+	start := func(l net.Listener, w *io.PipeWriter, in *io.PipeReader, p *pairing) {
+		go func() { done <- servePair(ctx, l, json.NewEncoder(w), bufio.NewScanner(in), p); w.Close() }()
+	}
+	start(listener, writer, input, settings)
 	decoder := json.NewDecoder(reader)
 	next := func(kind string) event {
 		t.Helper()
@@ -131,18 +148,62 @@ func checkTransport(t *testing.T, classes, mode string) {
 	}
 	invitation := next("invite")
 	cmd := exec.CommandContext(ctx, "java", "-cp", classes, "local.relay.companion.TransportCheck")
-	cmd.Stdin = strings.NewReader(invitation.QR + "\n" + stageCertificate + "\n")
+	send, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer send.Close()
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	next("paired")
+	io.WriteString(send, invitation.QR+"\n"+stageCertificate+"\n")
+	paired := next("paired")
+	if remember {
+		control.Close()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		record, err := decodePairing([]byte(paired.Pairing))
+		if err != nil || record.Room != settings.Room || record.Seed != settings.Seed {
+			t.Fatal("pairing record lost")
+		}
+		nextListener, err := tunnel.Resume(ctx, record.Address, record.Secret, record.Room)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input, control = io.Pipe()
+		defer input.Close()
+		defer control.Close()
+		jobs = json.NewEncoder(control)
+		reader, writer = io.Pipe()
+		defer reader.Close()
+		decoder = json.NewDecoder(reader)
+		start(nextListener, writer, input, record)
+		next("resumed")
+		io.WriteString(send, "restart\n")
+	} else if paired.Pairing != "" {
+		t.Fatal("saved temporary key")
+	}
 	first := next("test")
 	io.WriteString(control, first.ID+"\n")
-	a, b, c, long := next("preview"), next("preview"), next("preview"), next("preview")
+	denied := next("filter")
+	if denied.Text != "" || denied.Sender != "" || denied.Title != "" || denied.Token != "" || denied.Contact != fmt.Sprintf("%x", sha256.Sum256([]byte("+12025550123"))) || denied.Alias != fmt.Sprintf("%x", sha256.Sum256([]byte("hidden"))) {
+		t.Fatal("filter exposed content or wrong identifier")
+	}
+	io.WriteString(control, "filter:"+denied.ID+":deny\n")
+	preview := func() event {
+		filter := next("filter")
+		io.WriteString(control, "filter:"+denied.ID+":deny\nfilter:"+filter.ID+":allow\n")
+		return next("preview")
+	}
+	a, b, c, long := preview(), preview(), preview(), preview()
 	if !uuid.MatchString(a.Token) || a.ID != b.ID || a.ID == c.ID || a.Thread != c.Thread || a.Text != "Hello 🌎" || a.Sender != "You" ||
 		len(long.Text) != 4093 || strings.Contains(long.Text, "�") {
 		t.Fatal("preview identity, limit or Unicode mismatch")
+	}
+	if remember && !bytes.Equal(a.Photo, []byte{8, 9, 10}) {
+		t.Fatal("missing contact image")
 	}
 	second := next("test")
 	if first.ID == "" || first.ID == second.ID {
@@ -196,7 +257,11 @@ func checkTransport(t *testing.T, classes, mode string) {
 		t.Fatal("missing SMS")
 	}
 	push("sms", "+12025550123", "accepted", 10*time.Second)
-	push("reply", a.Token, "expired", 10*time.Second)
+	if remember {
+		push("reply", a.Token, "accepted", 10*time.Second)
+	} else {
+		push("reply", a.Token, "expired", 10*time.Second)
+	}
 	next("offline")
 	if err := cmd.Wait(); err != nil {
 		t.Fatal(err)

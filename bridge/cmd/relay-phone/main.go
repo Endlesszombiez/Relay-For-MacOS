@@ -1,24 +1,19 @@
-// relay-phone runs only during an owner-started, in-memory notification session.
+// relay-phone runs for one pairing, with credentials passed only through anonymous pipes.
 package main
 
 import (
 	"bufio"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"os"
 	"strconv"
@@ -31,6 +26,10 @@ import (
 )
 
 type event struct {
+	Contact   string `json:"contact,omitempty"`
+	Alias     string `json:"alias,omitempty"`
+	Pairing   string `json:"pairing,omitempty"`
+	Photo     []byte `json:"photo,omitempty"`
 	SMS       bool   `json:"sms,omitempty"`
 	Token     string `json:"token,omitempty"`
 	Kind      string `json:"kind"`
@@ -62,17 +61,46 @@ func localAddress() net.IP {
 
 func main() {
 	out := json.NewEncoder(os.Stdout)
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Hour)
+	mode := ""
+	if len(os.Args) > 1 {
+		mode = os.Args[1]
+	}
+	var p *pairing
+	ctx, cancel := context.WithCancel(context.Background())
+	if mode == "--remember" || mode == "--remember-server" || mode == "--resume" {
+		p = &pairing{}
+	} else {
+		timer := time.AfterFunc(8*time.Hour, cancel)
+		defer timer.Stop()
+	}
 	defer cancel()
 	lines := bufio.NewScanner(os.Stdin)
 	var listener net.Listener
 	var err error
-	if len(os.Args) == 2 && os.Args[1] == "--server" {
-		var cfg struct{ Address, Secret string }
-		if !lines.Scan() || json.Unmarshal(lines.Bytes(), &cfg) != nil {
+	if mode == "--resume" {
+		if !lines.Scan() {
 			return
 		}
-		listener, err = tunnel.New(ctx, cfg.Address, cfg.Secret)
+		p, err = decodePairing(lines.Bytes())
+		if err != nil {
+			return
+		}
+	}
+	if mode == "--server" || mode == "--remember-server" || (p != nil && p.Address != "") {
+		var cfg struct{ Address, Secret string }
+		if mode == "--resume" {
+			cfg.Address, cfg.Secret = p.Address, p.Secret
+		} else if !lines.Scan() || json.Unmarshal(lines.Bytes(), &cfg) != nil {
+			return
+		}
+		if mode == "--resume" {
+			listener, err = tunnel.Resume(ctx, cfg.Address, cfg.Secret, p.Room)
+		} else {
+			listener, err = tunnel.New(ctx, cfg.Address, cfg.Secret)
+			if err == nil && p != nil {
+				p.Address, p.Secret, p.Room = cfg.Address, cfg.Secret, listener.(*tunnel.Listener).Room()
+			}
+		}
 		if err != nil {
 			kind := "server_unreachable"
 			var dns *net.DNSError
@@ -93,18 +121,27 @@ func main() {
 			return
 		}
 	} else {
-		ip := localAddress()
-		if ip == nil {
-			_ = out.Encode(event{Kind: "no_network"})
-			return
+		var address *net.TCPAddr
+		if mode == "--resume" {
+			address, _ = net.ResolveTCPAddr("tcp4", p.Local)
+		} else {
+			ip := localAddress()
+			if ip == nil {
+				_ = out.Encode(event{Kind: "no_network"})
+				return
+			}
+			address = &net.TCPAddr{IP: ip}
 		}
-		listener, err = net.ListenTCP("tcp4", &net.TCPAddr{IP: ip})
+		listener, err = net.ListenTCP("tcp4", address)
+		if err == nil && p != nil {
+			p.Local = listener.Addr().String()
+		}
 		if err != nil {
 			_ = out.Encode(event{Kind: "failed"})
 			return
 		}
 	}
-	if serve(ctx, listener, out, lines) != nil {
+	if servePair(ctx, listener, out, lines, p) != nil {
 		_ = out.Encode(event{Kind: "failed"})
 	}
 }
@@ -114,7 +151,13 @@ func main() {
 func (r *receiver) readCommands(lines *bufio.Scanner, cancel context.CancelFunc) {
 	defer cancel()
 	for lines.Scan() {
-		if strings.HasPrefix(lines.Text(), "{") {
+		if strings.HasPrefix(lines.Text(), "filter:") {
+			select {
+			case r.decisions <- lines.Text():
+			case <-r.ctx.Done():
+				return
+			}
+		} else if strings.HasPrefix(lines.Text(), "{") {
 			var q request
 			if json.Unmarshal(lines.Bytes(), &q) != nil {
 				return
@@ -149,43 +192,52 @@ type receiver struct {
 	channel     string
 	sync.Mutex
 	paired      bool
+	saved       *pairing
 	invite, key [32]byte
 	expires     time.Time
 	output      *json.Encoder
 	ctx         context.Context
 	receipts    chan string
+	decisions   chan string
+	filterLock  sync.Mutex
+	filterID    uint64
 	testLock    sync.Mutex
 	testNumber  uint64
 }
 
-func serve(parent context.Context, listener net.Listener, output *json.Encoder, lines *bufio.Scanner) error {
+func servePair(parent context.Context, listener net.Listener, output *json.Encoder, lines *bufio.Scanner, p *pairing) error {
 	defer listener.Close()
 	ctx, cancel := context.WithCancel(parent)
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	defer cancel()
-	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	config, pin, err := certificates(p)
 	if err != nil {
 		return err
 	}
-	now := time.Now()
-	template := &x509.Certificate{Subject: pkix.Name{CommonName: "Relay"}, SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(9 * time.Hour),
-		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &private.PublicKey, private)
-	if err != nil {
-		return err
-	}
-	config := &tls.Config{MinVersion: tls.VersionTLS13, SessionTicketsDisabled: true,
-		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: private}}}
-	r := &receiver{ctx: ctx, receipts: make(chan string, 8), output: output, expires: now.Add(5 * time.Minute)}
-	rand.Read(r.invite[:])
-	rand.Read(r.key[:])
-	qr := fmt.Sprintf("relay1|%s|%x|%x", listener.Addr(), sha256.Sum256(der), r.invite)
-	if remote, ok := listener.(*tunnel.Listener); ok {
-		qr = fmt.Sprintf("relay2|%s|%x|%x", remote.Invite(), sha256.Sum256(der), r.invite)
-	}
-	if err = output.Encode(event{Kind: "invite", QR: qr}); err != nil {
-		return err
+	r := &receiver{ctx: ctx, receipts: make(chan string, 8), decisions: make(chan string, 8), output: output, expires: time.Now().Add(5 * time.Minute), saved: p}
+	if p != nil && p.Seed != [32]byte{} {
+		r.key = p.Seed
+		r.paired = true
+		if err = output.Encode(event{Kind: "resumed"}); err != nil {
+			return err
+		}
+	} else {
+		rand.Read(r.invite[:])
+		rand.Read(r.key[:])
+		version := 1
+		endpoint := listener.Addr().String()
+		if remote, ok := listener.(*tunnel.Listener); ok {
+			version = 2
+			endpoint = remote.Invite()
+		}
+		if p != nil {
+			version += 2
+		}
+		qr := fmt.Sprintf("relay%d|%s|%x|%x", version, endpoint, pin, r.invite)
+		if err = output.Encode(event{Kind: "invite", QR: qr}); err != nil {
+			return err
+		}
 	}
 	go r.readCommands(lines, cancel)
 	timer := time.AfterFunc(time.Until(r.expires), func() {
@@ -230,7 +282,14 @@ func serve(parent context.Context, listener net.Listener, output *json.Encoder, 
 // session credential. No remote client can choose the event type sent to Swift.
 func (r *receiver) handle(c io.ReadWriter) {
 	var header [33]byte
-	if _, err := io.ReadFull(c, header[:]); err != nil {
+	if _, err := io.ReadFull(c, header[:1]); err != nil {
+		return
+	}
+	if header[0] == 'P' || r.saved == nil {
+		if _, err := io.ReadFull(c, header[1:]); err != nil {
+			return
+		}
+	} else if !r.authenticate(c, header[0]) {
 		return
 	}
 	if header[0] == 'P' {
@@ -242,23 +301,44 @@ func (r *receiver) handle(c io.ReadWriter) {
 		r.paired = true
 		clear(r.invite[:])
 		if _, err := c.Write(r.key[:]); err == nil {
-			_ = r.output.Encode(event{Kind: "paired"})
+			e := event{Kind: "paired"}
+			if r.saved != nil {
+				r.saved.Seed = r.key
+				data, err := json.Marshal(r.saved)
+				if err != nil {
+					return
+				}
+				e.Pairing = base64.StdEncoding.EncodeToString(data)
+			}
+			_ = r.output.Encode(e)
 		}
 		return
 	}
 	r.Lock()
-	valid := r.paired && subtle.ConstantTimeCompare(r.key[:], header[1:]) == 1
+	valid := r.paired && (r.saved != nil || subtle.ConstantTimeCompare(r.key[:], header[1:]) == 1)
 	r.Unlock()
 	if !valid {
 		return
 	}
 	var e event
+	if header[0] == 'B' {
+		if !r.allowPreview(c, &e) {
+			return
+		}
+		if _, err := io.ReadFull(c, header[:1]); err != nil || (header[0] != 'M' && header[0] != 'R') {
+			return
+		}
+	}
 	switch header[0] {
 	case 'T':
 		r.test(c)
 		return
 	case 'C':
 		if conn, ok := c.(net.Conn); ok {
+			if r.saved != nil {
+				timer := time.AfterFunc(8*time.Hour, func() { conn.Close() })
+				defer timer.Stop()
+			}
 			r.control(conn)
 		}
 		return
@@ -275,9 +355,13 @@ func (r *receiver) handle(c io.ReadWriter) {
 		if _, err := io.ReadFull(c, ids[:]); err != nil {
 			return
 		}
+		thread, stamp := e.Thread, e.Timestamp
 		e.Thread = hex.EncodeToString(ids[:32])
 		e.ID = hex.EncodeToString(ids[32:])
 		if binary.Read(c, binary.BigEndian, &e.Timestamp) != nil || e.Timestamp <= 0 || e.Timestamp > time.Now().Add(24*time.Hour).UnixMilli() {
+			return
+		}
+		if thread != "" && (thread != e.Thread || stamp != e.Timestamp) {
 			return
 		}
 		for _, field := range []struct {
@@ -293,6 +377,16 @@ func (r *receiver) handle(c io.ReadWriter) {
 				return
 			}
 			*field.dest = string(buf)
+		}
+		if r.saved != nil {
+			var n uint16
+			if binary.Read(c, binary.BigEndian, &n) != nil || n > 12288 {
+				return
+			}
+			e.Photo = make([]byte, n)
+			if _, err := io.ReadFull(c, e.Photo); err != nil {
+				return
+			}
 		}
 		if strings.TrimSpace(e.Text) == "" || strings.TrimSpace(e.Title) == "" {
 			return
@@ -338,6 +432,50 @@ func (r *receiver) test(c io.Writer) {
 			return
 		case <-r.ctx.Done():
 			return
+		}
+	}
+}
+
+// Preview submissions are serialized on Android. Match the Swift decision to
+// this request, independently of connection test receipts and outbound jobs.
+func (r *receiver) allowPreview(c io.ReadWriter, e *event) bool {
+	if !r.filterLock.TryLock() {
+		return false
+	}
+	defer r.filterLock.Unlock()
+	var ids [96]byte
+	if _, err := io.ReadFull(c, ids[:]); err != nil {
+		return false
+	}
+	if binary.Read(c, binary.BigEndian, &e.Timestamp) != nil || e.Timestamp <= 0 {
+		return false
+	}
+	e.Kind = "filter"
+	e.Thread = hex.EncodeToString(ids[:32])
+	e.Alias = hex.EncodeToString(ids[32:64])
+	if [32]byte(ids[64:]) != [32]byte{} {
+		e.Contact = hex.EncodeToString(ids[64:])
+	}
+	r.filterID++
+	e.ID = strconv.FormatUint(r.filterID, 10)
+	r.emit(*e)
+	timeout := time.NewTimer(3 * time.Second)
+	defer timeout.Stop()
+	for {
+		select {
+		case decision := <-r.decisions:
+			switch decision {
+			case "filter:" + e.ID + ":allow":
+				_, err := c.Write([]byte{1})
+				return err == nil
+			case "filter:" + e.ID + ":deny":
+				_, _ = c.Write([]byte{0})
+				return false
+			}
+		case <-timeout.C:
+			return false
+		case <-r.ctx.Done():
+			return false
 		}
 	}
 }

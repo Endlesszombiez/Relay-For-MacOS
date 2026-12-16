@@ -74,3 +74,26 @@ func TestInventoryRejectsBadPagesAndRedactsErrors(t *testing.T) {
 		t.Fatal("cancelled request was dispatched")
 	}
 }
+
+// A change in either upstream shortcut warrants revisiting the login design.
+// This predicate is not evidence that a session is authorized.
+func TestHasCookiesDoesNotProveLogin(t *testing.T) {
+	for _, auth := range []*libgm.AuthData{
+		{},
+		{DestRegID: [16]byte{1}, Cookies: map[string]string{}},
+	} {
+		if !auth.HasCookies() {
+			t.Fatal("upstream session preconditions changed, review before pairing")
+		}
+	}
+}
+
+func TestInventoryRecognizesTypedCursorWithoutExposingIt(t *testing.T) {
+	source := &fakeInventory{page: &gmproto.ListConversationsResponse{
+		Cursor: &gmproto.Cursor{LastItemID: "CANARY"},
+	}}
+	result, err := firstPage(t.Context(), source)
+	if err != nil || source.calls != 1 || result != (summary{HasCursor: true}) {
+		t.Fatal("expected one page and only a continuation hint")
+	}
+}

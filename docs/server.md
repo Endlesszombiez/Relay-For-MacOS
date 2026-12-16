@@ -1,6 +1,6 @@
 # Relay server for 5G
 
-Relay for Mac 0.5.0 and Relay Companion 0.4 support **Server · 5G** over `wss://messages.thecolony.cloud/relay` (port 443). Cloudflare accepts public WSS on port 443. The Docker origin listens for private HTTP upgrades on port 8180. Both devices initiate outbound connections. The existing **Local Wi-Fi** mode still works directly without Docker. For a private TCP broker, explicitly enter `host:8443` on the Mac. WSS never falls back to TCP.
+Relay for Mac 0.7.0 and Relay Companion 0.6 support **Server · 5G** over `wss://messages.thecolony.cloud/relay` (port 443). Cloudflare accepts public WSS on port 443. The Docker origin listens for private HTTP upgrades on port 8180. Both devices initiate outbound connections. The existing **Local Wi-Fi** mode still works directly without Docker. For a private TCP broker, explicitly enter `host:8443` on the Mac. WSS never falls back to TCP.
 
 ## Stage before routing traffic
 
@@ -49,9 +49,9 @@ GitHub [defaults new container packages to private](https://docs.github.com/en/p
 
 4. Transfer `RELAY_KEY` privately to your Mac. Select **Server · 5G**, verify the endpoint, enter the 64 hexadecimal characters and choose **Create pairing code**. The QR carries the endpoint and the phone's scoped credential. It expires in five minutes. Keep it private and rescan after changing transports.
 
-5. On the Galaxy turn off Wi-Fi to test mobile data. Scan the QR with Relay Companion and tap **Send a test to the Mac**. Confirm the new count and timestamp in the Mac sidebar. No SMS is sent. For a second test choose **Allow Mac messaging**, leave direct SMS off and use **⌘N → Google Messages draft**. Discard the draft on the phone. Enable notification sharing only if you want alerts and reply actions.
+5. On the Galaxy turn off Wi-Fi to test mobile data. Scan the QR with Relay Companion and tap **Send a test to the Mac**. Expand **Paired via server** in the Mac sidebar to confirm the new count and timestamp. No SMS is sent. For a second test choose **Allow Mac messaging**, leave direct SMS off and use **⌘N → Google Messages draft**. Discard the draft on the phone. Enable notification sharing only if you want alerts and reply actions.
 
-6. Leave Relay running on the Mac. The session lasts up to eight hours. If mobile data changes, the phone will try to reconnect while Mac messaging is enabled. Repeat the connection test after a network change. A failed preview can be lost. Check your phone before repeating a request whose result is unknown.
+6. Leave Relay running on the Mac. With [remembered pairing](galaxy.md#privacy-and-session-lifetime), closing the window keeps Relay active and reopening after quit restores the connection. A temporary pairing lasts up to eight hours. If mobile data changes, the phone will try to reconnect while Mac messaging is enabled. Repeat the connection test after a network change. A failed preview can be lost. Check your phone before repeating a request whose result is unknown.
 
 ## Dedicated Cloudflare Tunnel
 
@@ -149,5 +149,5 @@ Connection logs record timing, socket numbers, roles and fixed status codes. The
 
 - Run `docker compose logs --tail 20 relay` to check startup errors. Check the host's port and firewall if pairing times out. Use automatic time on both devices. If the service restarts, verify that `RELAY_KEY` contains exactly 64 hexadecimal characters.
 - Stop with `docker compose down`. To rotate the secret, replace `RELAY_KEY` with a new value from `openssl rand -hex 32`, run `docker compose up -d` and pair using the new key. Remove old copies. Keep the key out of source control, Docker build contexts and support requests.
-- The server authenticates each connection with a fresh random challenge and HMAC-SHA256. The Mac gets a random room and derives a phone credential scoped to that room. Only the Mac can register a waiting socket. The QR also pins an ephemeral TLS 1.3 certificate and contains a one-time invitation. Pairing credentials, previews, reply actions and messages travel inside that encrypted connection. The server sees addresses, a random room identifier, timing and traffic sizes. It has no message database, offline queue or destination dialing feature.
+- The server authenticates each connection with a fresh random challenge and HMAC-SHA256. The Mac gets a random room and derives a phone credential scoped to that room. Only the Mac can register a waiting socket. The QR pins the Mac public key for a remembered pairing or the exact TLS certificate for a temporary pairing. It contains a one-time invitation. Pairing credentials, previews, reply actions and messages travel inside that encrypted connection. The server sees addresses, a random room identifier, timing and traffic sizes. It has no message database, offline queue or destination dialing feature.
 - The server is a non-root, read-only container with 128 connection slots. The test command in the full repository, `./scripts/server-test`, uses a disposable key and random loopback ports on a local Docker engine. It requires Compose with support for `!override`, plus the Android and Go build prerequisites. It sends synthetic data only.

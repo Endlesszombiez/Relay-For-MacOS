@@ -3,7 +3,7 @@ package local.relay.companion;
 import java.util.concurrent.*;
 import android.os.SystemClock;
 
-// No preferences, files, alarms or boot receiver. Process death forgets the pairing.
+// Only the optional encrypted pairing survives process death. Never persist message data.
 final class Session {
     private static final ThreadPoolExecutor queue = new ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(40), new ThreadPoolExecutor.AbortPolicy());
@@ -25,14 +25,24 @@ final class Session {
                 Link candidate = Link.pair(qr);
                 synchronized (Session.class) {
                     if (generation != ticket) return;
+                    boolean remembered = candidate.remembered();
+                    if (remembered) PairingStore.save(candidate);
+                    else PairingStore.forget();
                     link = candidate;
-                    deadline = SystemClock.elapsedRealtime() + TimeUnit.HOURS.toMillis(8);
-                    status = "Paired. Sharing is off.";
+                    deadline = remembered ? Long.MAX_VALUE : SystemClock.elapsedRealtime() + TimeUnit.HOURS.toMillis(8);
+                    status = remembered ? "Mac remembered. Sharing is off." : "Paired for eight hours. Sharing is off.";
                 }
             } catch (Exception e) {
                 if (generation == ticket) status = "Couldn’t pair. Check the network and scan a fresh code.";
             } finally { if (generation == ticket) busy = false; }
         });
+    }
+
+    static synchronized void restore(Link saved, boolean sharing) {
+        deadline = Long.MAX_VALUE;
+        link = saved;
+        enabledAt = sharing ? System.currentTimeMillis() : 0;
+        status = sharing ? "Mac remembered. Sharing new previews." : "Mac remembered. Sharing is off.";
     }
 
     static synchronized boolean paired() {
@@ -42,6 +52,7 @@ final class Session {
 
     static synchronized void disconnect() {
         Outbound.disable();
+        PairingStore.forget();
         Messages.clear();
         generation++;
         enabledAt = 0;
@@ -57,6 +68,7 @@ final class Session {
         generation++;
         queue.getQueue().clear();
         enabledAt = enabled && paired() ? System.currentTimeMillis() : 0;
+        PairingStore.sharing(enabledAt != 0);
         status = enabledAt == 0 ? "Sharing paused." : "Waiting for new Google Messages notifications.";
     }
 
@@ -74,8 +86,8 @@ final class Session {
             queue.execute(() -> {
                 if (ticket != generation || current == null || !paired()) return;
                 try {
-                    current.send(preview);
-                    if (ticket == generation) status = "Mac received a preview.";
+                    boolean delivered = current.send(preview);
+                    if (ticket == generation) status = delivered ? "Mac received a preview." : "Preview filtered on Mac.";
                 } catch (Exception e) {
                     if (ticket == generation) status = "Delivery failed. Check the network and the Mac session. Try a test.";
                 }

@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.relay.companion"
-    android:versionCode="4" android:versionName="0.4">
+    android:versionCode="6" android:versionName="0.6">
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="37"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK"/>
@@ -9,7 +9,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING"/>
     <uses-feature android:name="android.hardware.telephony" android:required="false"/>
-    <application android:label="Relay Companion" android:allowBackup="false"
+    <application android:icon="@mipmap/relay" android:name=".PairingStore" android:label="Relay Companion" android:allowBackup="false"
         android:usesCleartextTraffic="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity android:name=".Main" android:exported="true" android:screenOrientation="portrait">
             <intent-filter>

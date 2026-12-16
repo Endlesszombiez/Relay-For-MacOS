@@ -67,13 +67,21 @@ func validEndpoint(address string) bool {
 }
 
 func New(ctx context.Context, address, secret string) (*Listener, error) {
+	var room Key
+	rand.Read(room[:])
+	return Resume(ctx, address, secret, room)
+}
+
+func (l *Listener) Room() Key { return l.room }
+
+func Resume(ctx context.Context, address, secret string, room Key) (*Listener, error) {
 	key, err := ParseKey(secret)
 	if err != nil || !validEndpoint(address) {
 		return nil, errors.New("invalid server settings")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	l := &Listener{ctx: ctx, cancel: cancel, address: address, master: key}
-	rand.Read(l.room[:])
+	l := &Listener{ctx: ctx, cancel: cancel, address: address, master: key, room: room}
+
 	l.first, err = l.register()
 	if err != nil {
 		cancel()

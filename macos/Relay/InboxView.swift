@@ -35,13 +35,16 @@ struct Avatar: View {
     let name: String
     var group = false
     var size: CGFloat = 42
+    var photo: Data?
 
     var body: some View {
         let colors: [Color] = [.indigo, .relay, .orange, .purple, .blue, .pink]
         let color = colors[name.utf8.reduce(0) { $0 + Int($1) } % colors.count]
         Circle().fill(color.gradient)
             .overlay {
-                if group {
+                if let photo, let image = NSImage(data: photo) {
+                    Image(nsImage: image).resizable().scaledToFill().clipShape(Circle())
+                } else if group {
                     Image(systemName: "person.2.fill").font(.system(size: size * 0.42))
                 } else {
                     Text(name.split(separator: " ").compactMap(\.first).prefix(2).map(String.init).joined().uppercased())

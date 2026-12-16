@@ -15,8 +15,12 @@ echo "71de5d89341b5fcf5dd89da7f44e84d825d0e084cdf3ec77c9abe26b0f0ceb13  $out/zxi
 work="$(mktemp -d "$out/build.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/classes" "$work/dex"
-javac --release 11 -encoding UTF-8 -classpath "$platform:$out/zxing.jar" -d "$work/classes" android/src/local/relay/companion/*.java
-"$tools/aapt2" link -I "$platform" --manifest android/AndroidManifest.xml -o "$work/app.apk"
+mkdir "$work/generated"
+"$tools/aapt2" compile --dir android/res -o "$work/resources.zip"
+"$tools/aapt2" link -I "$platform" --manifest android/AndroidManifest.xml --java "$work/generated" \
+    -o "$work/app.apk" "$work/resources.zip"
+javac --release 11 -encoding UTF-8 -classpath "$platform:$out/zxing.jar" -d "$work/classes" \
+    "$work/generated/local/relay/companion/R.java" android/src/local/relay/companion/*.java
 "$tools/d8" --min-api 30 --lib "$platform" --output "$work/dex" "$work"/classes/local/relay/companion/*.class "$out/zxing.jar"
 (cd "$work/dex" && zip -q -0 ../app.apk classes*.dex)
 "$tools/zipalign" -p 4 "$work/app.apk" "$work/aligned.apk"

@@ -4,6 +4,8 @@
 
 **Decision** — Keep direct Google login disabled. The owner selected a [native Android notification companion](galaxy.md) for new previews after confirming that existing conversations appeared in Chrome only. An optional [browser trial](pairing.md) opens the official Google Messages site in Chrome Guest, independently of the native transport. The Go API compiles. A supported sign-in path that meets the owner's privacy requirements has yet to be demonstrated. No phone, browser session, personal message, pairing or real recipient was used.
 
+See the [Phase 2 investigation](phase-2.md) for the updated login analysis, alternatives, offline probes and proposed device trial.
+
 ## Pinned candidate
 
 [mautrix-gmessages v0.2611.0](https://github.com/mautrix/gmessages/tree/3c3a87849d0a1bebc415493927be0314ec7e245b) is pinned by version and module checksums. Its module declares Go 1.26.0 with a 1.27.4 toolchain suggestion. [The API probe](../bridge/internal/probe/libgm_test.go) checks method signatures against Go 1.27.5. [Offline tests](../bridge/internal/probe/inventory_test.go) verify that an existing synthetic Google registration without cookies is rejected before network access and project a synthetic page into counts. A fresh AuthData object alone does not reliably trigger that guard. Never rely on HasCookies alone to prevent network requests. The packaged demo links only local packages and the Go standard library.

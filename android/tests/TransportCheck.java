@@ -13,7 +13,7 @@ public final class TransportCheck {
         checkTestLifecycle();
         BufferedReader input = new BufferedReader(new InputStreamReader(System.in));
         String qr = input.readLine();
-        if (qr.startsWith("relay2|wss://")) {
+        if (qr.startsWith("relay2|wss://") || qr.startsWith("relay4|wss://")) {
             try { Link.pair(qr); throw new AssertionError("untrusted edge accepted"); }
             catch (SSLHandshakeException expected) {}
             byte[] der = Base64.getDecoder().decode(input.readLine());
@@ -29,14 +29,27 @@ public final class TransportCheck {
         }
         String[] fields = qr.split("\\|");
         Link link;
-        if (fields[0].equals("relay2")) {
+        if (fields[0].equals("relay2") || fields[0].equals("relay4")) {
             for (int index : new int[]{3,4,5}) {
                 String[] invalid = fields.clone();
                 invalid[index] = "00".repeat(32);
                 try { Link.pair(String.join("|", invalid)); throw new AssertionError("bad credential accepted"); }
                 catch (IOException expected) {}
             }
-            link = Link.pair(qr);
+            Link initial = Link.pair(qr);
+            if (fields[0].equals("relay4")) {
+                String record = initial.record();
+                if (record == null || record.equals(qr)) throw new AssertionError("bad pairing record");
+                if (!"restart".equals(input.readLine())) throw new AssertionError("no restart");
+                try {
+                    Link.restore(record.substring(0,record.lastIndexOf('|')+1)+"00".repeat(32)).sendTest();
+                    throw new AssertionError("wrong pairing accepted");
+                } catch (IOException expected) {}
+                link = Link.restore(record);
+            } else {
+                if (initial.record() != null) throw new AssertionError("saved temporary pairing");
+                link = initial;
+            }
             try { Link.pair(qr); throw new AssertionError("reused invitation accepted"); }
             catch (IOException expected) {}
         } else {
@@ -60,10 +73,14 @@ public final class TransportCheck {
         ConnectionTest test = new ConnectionTest(Runnable::run);
         test.start(link::sendTest);
         if (!test.result().startsWith("Mac confirmed")) throw new AssertionError("first test failed");
+        Link.Preview blocked = new Link.Preview("demo-key","Group","Hidden","Must never cross",1700000000000L,0);
+        blocked.contact = "+1 (202) 555-0123";
+        if (link.send(blocked)) throw new AssertionError("blocked preview reported as sent");
         for (int i : new int[]{0,0,1}) {
             Link.Preview preview = new Link.Preview("demo-key","Group","You","Hello 🌎",1700000000000L,i);
             preview.token = "11111111-1111-1111-1111-111111111111";
-            link.send(preview);
+            preview.photo = new byte[]{8, 9, 10};
+            if (!link.send(preview)) throw new AssertionError("allowed preview rejected");
         }
         link.send(new Link.Preview("demo-key","Group","Maya","a"+"🌎".repeat(1200),1700000001000L,0));
         test.start(link::sendTest);
@@ -89,7 +106,7 @@ public final class TransportCheck {
             if (op == 'r' ? !to.equals("11111111-1111-1111-1111-111111111111") : !to.equals("+12025550123"))
                 throw new AssertionError();
             seen.append(op);
-            return op == 'r' ? 2 : 1;
+            return op == 'r' && !fields[0].equals("relay4") ? 2 : 1;
         }, () -> seen.length() < 3);
         if (!seen.toString().equals("dsr")) throw new AssertionError("unexpected commands");
     }
